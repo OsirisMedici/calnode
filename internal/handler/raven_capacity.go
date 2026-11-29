@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -44,7 +43,20 @@ func (h *Handler) RavenProviderStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	h.writeJSON(w, 200, map[string]any{"providers": providers, "connections": connections, "unconfigured_providers": unconfiguredProviders(svc), "shared_capacity": true, "external_event_sync": false})
+	video := map[string]bool{"google_meet": false, "teams": false}
+	if svc != nil && input.Host != "" {
+		for kind, provider := range map[string]string{"google_meet": "google", "teams": "microsoft"} {
+			if svc.Provider(provider) != nil {
+				ready, err := svc.CanAutoGenerate(r.Context(), input.Host, kind)
+				if err != nil {
+					h.writeError(w, 503, "video connection status unavailable")
+					return
+				}
+				video[kind] = ready
+			}
+		}
+	}
+	h.writeJSON(w, 200, map[string]any{"providers": providers, "video": video, "connections": connections, "unconfigured_providers": unconfiguredProviders(svc), "shared_capacity": true, "external_event_sync": true, "email_enabled": h.mailer != nil && h.isEmailEnabled()})
 }
 
 func (h *Handler) RavenConnectProvider(w http.ResponseWriter, r *http.Request) {
@@ -109,37 +121,9 @@ func (h *Handler) RavenDisconnectProvider(w http.ResponseWriter, r *http.Request
 	h.writeJSON(w, 200, map[string]bool{"disconnected": true})
 }
 
-func (h *Handler) ravenProviderFree(ctx context.Context, items []booking.CapacityItem) (bool, error) {
-	for _, item := range items {
-		for _, key := range item.Keys {
-			if !strings.HasPrefix(key.Key, "person:") {
-				continue
-			}
-			host := strings.TrimPrefix(key.Key, "person:")
-			var count int
-			if err := h.db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE id=? AND archived_at IS NULL", host).Scan(&count); err != nil {
-				return false, err
-			}
-			if count != 1 {
-				return false, booking.ErrCapacityCommand
-			}
-			if cal := h.getCal(); cal != nil {
-				busy, err := cal.FreeBusy(ctx, host, item.Start, item.End)
-				if err != nil {
-					return false, err
-				}
-				for _, interval := range busy {
-					if interval.Start.Before(item.End) && interval.End.After(item.Start) {
-						return false, nil
-					}
-				}
-			}
-		}
-	}
-	return true, nil
-}
-
 func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
+	h.ravenCalendarMu.RLock()
+	defer h.ravenCalendarMu.RUnlock()
 	caller, ok := userFromContext(r.Context())
 	if !ok || !caller.IsAdmin {
 		h.writeError(w, 403, "admin access required")
@@ -176,6 +160,7 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	busyByHost := map[string][]slots.Interval{}
+	ownedByHost := map[string][]ravenOwnedEvent{}
 	for host, window := range ranges {
 		var count int
 		if h.db.QueryRowContext(r.Context(), "SELECT count(*) FROM users WHERE id=? AND archived_at IS NULL", host).Scan(&count) != nil || count != 1 {
@@ -189,6 +174,12 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			busyByHost[host] = busy
+			owned, err := h.ravenOwnedEvents(r.Context(), host)
+			if err != nil {
+				h.writeError(w, 503, "provider event state unavailable")
+				return
+			}
+			ownedByHost[host] = owned
 		}
 	}
 	for _, command := range input.Candidates {
@@ -197,10 +188,9 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 		for _, item := range command.Items {
 			for _, key := range item.Keys {
 				if strings.HasPrefix(key.Key, "person:") {
-					for _, busy := range busyByHost[strings.TrimPrefix(key.Key, "person:")] {
-						if busy.Start.Before(item.End) && busy.End.After(item.Start) {
-							free = false
-						}
+					host := strings.TrimPrefix(key.Key, "person:")
+					if ravenBusyConflicts(busyByHost[host], item, command, ownedByHost[host]) {
+						free = false
 					}
 				}
 			}
@@ -228,6 +218,8 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 // RavenCapacity is a private integration command. Only an instance administrator
 // may manage capacity across people; customer-facing handlers cannot call it.
 func (h *Handler) RavenCapacity(w http.ResponseWriter, r *http.Request) {
+	h.ravenCalendarMu.RLock()
+	defer h.ravenCalendarMu.RUnlock()
 	caller, ok := userFromContext(r.Context())
 	if !ok || !caller.IsAdmin {
 		h.writeError(w, 403, "admin access required")
@@ -270,11 +262,14 @@ func (h *Handler) RavenCapacity(w http.ResponseWriter, r *http.Request) {
 					h.writeError(w, 503, "provider availability unavailable")
 					return
 				}
-				for _, interval := range busy {
-					if interval.Start.Before(item.End) && interval.End.After(item.Start) {
-						h.writeError(w, 409, "time unavailable")
-						return
-					}
+				owned, err := h.ravenOwnedEvents(r.Context(), host)
+				if err != nil {
+					h.writeError(w, 503, "provider event state unavailable")
+					return
+				}
+				if ravenBusyConflicts(busy, item, command, owned) {
+					h.writeError(w, 409, "time unavailable")
+					return
 				}
 			}
 		}
@@ -296,6 +291,37 @@ func (h *Handler) RavenCapacity(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(result)
+}
+
+func (h *Handler) RavenCapacityReceipt(w http.ResponseWriter, r *http.Request) {
+	caller, ok := userFromContext(r.Context())
+	if !ok || !caller.IsAdmin {
+		h.writeError(w, 403, "admin access required")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var input struct {
+		ID    string `json:"command_id"`
+		Scope string `json:"scope"`
+	}
+	if json.NewDecoder(r.Body).Decode(&input) != nil || input.ID == "" || input.Scope == "" {
+		h.writeError(w, 422, "invalid receipt")
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/finalize") {
+		if err := h.bookingSvc.FinalizeCapacity(r.Context(), input.ID, input.Scope); err != nil {
+			h.writeError(w, 503, "capacity finalization unavailable")
+			return
+		}
+		h.writeJSON(w, 200, map[string]bool{"finalized": true})
+		return
+	}
+	committed, finalized, err := h.bookingSvc.CapacityReceipt(r.Context(), input.ID, input.Scope)
+	if err != nil {
+		h.writeError(w, 503, "capacity receipt unavailable")
+		return
+	}
+	h.writeJSON(w, 200, map[string]bool{"committed": committed, "finalized": finalized})
 }
 
 // ProvisionRavenHost creates a non-login scheduling identity with a stable

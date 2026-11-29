@@ -404,10 +404,15 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 
 	// Users
 	mux.HandleFunc("POST /v1/raven/capacity", h.RequireAuth(h.RavenCapacity))
+	mux.HandleFunc("POST /v1/raven/receipt", h.RequireAuth(h.RavenCapacityReceipt))
+	mux.HandleFunc("POST /v1/raven/finalize", h.RequireAuth(h.RavenCapacityReceipt))
 	mux.HandleFunc("POST /v1/raven/availability", h.RequireAuth(h.RavenAvailability))
 	mux.HandleFunc("POST /v1/raven/status", h.RequireAuth(h.RavenProviderStatus))
 	mux.HandleFunc("POST /v1/raven/connect", h.RequireAuth(h.RavenConnectProvider))
 	mux.HandleFunc("POST /v1/raven/disconnect", h.RequireAuth(h.RavenDisconnectProvider))
+	mux.HandleFunc("POST /v1/raven/notifications", h.RequireAuth(h.RavenNotification))
+	mux.HandleFunc("POST /v1/raven/events", h.RequireAuth(h.RavenEvent))
+	mux.HandleFunc("POST /v1/raven/calendars", h.RequireAuth(h.RavenCalendars))
 	mux.HandleFunc("POST /v1/raven/hosts", h.RequireAuth(h.ProvisionRavenHost))
 	mux.HandleFunc("GET /v1/users", h.RequireAuth(h.ListUsers))
 	mux.HandleFunc("DELETE /v1/users/{id}", h.RequireAuth(h.DeleteUser))

@@ -162,3 +162,47 @@ func TestRavenCapacitySharesPhysicalProviderCalendarWithNativeBookings(t *testin
 		t.Fatal("Raven bypassed shared calendar", err)
 	}
 }
+
+func TestRavenCapacityRetainsOldWindowsUntilCanonicalCommit(t *testing.T) {
+	database := newTestDB(t)
+	service := booking.New(database)
+	host := seedHost(t, database)
+	item := func(id string, hour int) booking.CapacityItem {
+		return booking.CapacityItem{ID: id, Session: id, SeatLimit: 1, Start: slot(hour, 0), End: slot(hour+1, 0), Keys: []booking.CapacityKey{{Key: "person:" + host, Capacity: 1}}}
+	}
+	if _, err := service.ReserveCapacity(context.Background(), booking.CapacityCommand{ID: "original", Scope: "a", Items: []booking.CapacityItem{item("booking", 9)}}); err != nil {
+		t.Fatal(err)
+	}
+	move := booking.CapacityCommand{ID: "move", Scope: "a", Replace: []string{"booking"}, Items: []booking.CapacityItem{item("booking", 11)}, RetainReplaced: true}
+	if _, err := service.ReserveCapacity(context.Background(), move); err != nil {
+		t.Fatal(err)
+	}
+	for _, hour := range []int{9, 11} {
+		_, err := service.ReserveCapacity(context.Background(), booking.CapacityCommand{ID: fmt.Sprint("other", hour), Scope: "b", Items: []booking.CapacityItem{item(fmt.Sprint("other", hour), hour)}})
+		if !errors.Is(err, booking.ErrDoubleBooked) {
+			t.Fatal("pending move released a protected window", hour, err)
+		}
+	}
+	if err := service.FinalizeCapacity(context.Background(), "move", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReserveCapacity(context.Background(), booking.CapacityCommand{ID: "released-old", Scope: "b", Items: []booking.CapacityItem{item("released-old", 9)}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReserveCapacity(context.Background(), move); err != nil {
+		t.Fatal("same-key replay changed the finalized move", err)
+	}
+	if _, err := service.ReserveCapacity(context.Background(), booking.CapacityCommand{ID: "cancel", Scope: "a", Replace: []string{"booking"}, RetainReplaced: true}); err != nil {
+		t.Fatal(err)
+	}
+	probe := booking.CapacityCommand{ID: "released-new", Scope: "b", Items: []booking.CapacityItem{item("released-new", 11)}}
+	if _, err := service.ReserveCapacity(context.Background(), probe); !errors.Is(err, booking.ErrDoubleBooked) {
+		t.Fatal("pending cancellation released its window", err)
+	}
+	if err := service.FinalizeCapacity(context.Background(), "cancel", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReserveCapacity(context.Background(), probe); err != nil {
+		t.Fatal(err)
+	}
+}

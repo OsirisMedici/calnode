@@ -33,12 +33,13 @@ type CapacityItem struct {
 	Keys      []CapacityKey `json:"keys"`
 }
 type CapacityCommand struct {
-	ID      string         `json:"command_id"`
-	Scope   string         `json:"scope"`
-	Replace []string       `json:"replace"`
-	Adopt   []string       `json:"adopt,omitempty"`
-	Items   []CapacityItem `json:"items"`
-	DryRun  bool           `json:"dry_run"`
+	ID             string         `json:"command_id"`
+	Scope          string         `json:"scope"`
+	Replace        []string       `json:"replace"`
+	Adopt          []string       `json:"adopt,omitempty"`
+	Items          []CapacityItem `json:"items"`
+	DryRun         bool           `json:"dry_run"`
+	RetainReplaced bool           `json:"retain_replaced,omitempty"`
 }
 type CapacityResult struct {
 	IDs []string `json:"ids"`
@@ -96,7 +97,45 @@ func (s *Service) ReserveCapacity(ctx context.Context, command CapacityCommand) 
 			return result, err
 		}
 	}
+	type retainedItem struct {
+		id, scope, session, start, end string
+		seats                          int
+		keys                           []CapacityKey
+	}
+	retained := []retainedItem{}
+	capture := func(id, scope string) error {
+		if !command.RetainReplaced || command.DryRun {
+			return nil
+		}
+		old := retainedItem{id: id, scope: scope}
+		if err := tx.QueryRowContext(ctx, "SELECT session_key,start_at,end_at,seat_limit FROM raven_capacity_items WHERE id=? AND scope=?", id, scope).Scan(&old.session, &old.start, &old.end, &old.seats); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT capacity_key,capacity FROM raven_capacity_keys WHERE item_id=?", id)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key CapacityKey
+			if err := rows.Scan(&key.Key, &key.Capacity); err != nil {
+				return err
+			}
+			old.keys = append(old.keys, key)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		retained = append(retained, old)
+		return nil
+	}
 	for _, id := range command.Replace {
+		if err = capture(id, command.Scope); err != nil {
+			return result, err
+		}
 		res, e := tx.ExecContext(ctx, "DELETE FROM raven_capacity_items WHERE id=? AND scope=?", id, command.Scope)
 		if e != nil {
 			return result, e
@@ -109,6 +148,9 @@ func (s *Service) ReserveCapacity(ctx context.Context, command CapacityCommand) 
 	for _, id := range command.Adopt {
 		if !strings.HasPrefix(id, "legacy:") {
 			return result, ErrCapacityCommand
+		}
+		if err = capture(id, "raven-native"); err != nil {
+			return result, err
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM raven_capacity_items WHERE id=? AND scope='raven-native'", id); err != nil {
 			return result, err
@@ -169,6 +211,7 @@ func (s *Service) ReserveCapacity(ctx context.Context, command CapacityCommand) 
 				return result, ErrDoubleBooked
 			}
 		}
+		var existing int;if err=tx.QueryRowContext(ctx,"SELECT count(*) FROM raven_capacity_items WHERE id=?",item.ID).Scan(&existing);err!=nil{return result,err};if existing!=0{return result,ErrCapacityCommand}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO raven_capacity_items(id,scope,session_key,seat_limit,start_at,end_at) VALUES(?,?,?,?,?,?)", item.ID, command.Scope, item.Session, item.SeatLimit, start, end); err != nil {
 			return result, fmt.Errorf("capacity insert: %w", err)
 		}
@@ -186,5 +229,58 @@ func (s *Service) ReserveCapacity(ctx context.Context, command CapacityCommand) 
 	if _, err = tx.ExecContext(ctx, "INSERT INTO raven_capacity_commands(command_id,scope,fingerprint,response) VALUES(?,?,?,?)", command.ID, command.Scope, fingerprint, string(response)); err != nil {
 		return result, err
 	}
+	// Keep the old capacity until Raven has committed the new canonical rows.
+	// These holds are deliberately conservative during an interrupted response.
+	for _, old := range retained {
+		ghost := "pending:" + command.ID + ":" + old.id
+		if _, err = tx.ExecContext(ctx, "INSERT INTO raven_capacity_items(id,scope,session_key,seat_limit,start_at,end_at) VALUES(?,?,?,?,?,?)", ghost, old.scope, old.session, old.seats, old.start, old.end); err != nil {
+			return result, err
+		}
+		for _, key := range old.keys {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO raven_capacity_keys(item_id,capacity_key,capacity) VALUES(?,?,?)", ghost, key.Key, key.Capacity); err != nil {
+				return result, err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO raven_capacity_pending(command_id,scope,item_id) VALUES(?,?,?)", command.ID, command.Scope, ghost); err != nil {
+			return result, err
+		}
+	}
 	return result, tx.Commit()
+}
+
+func (s *Service) CapacityReceipt(ctx context.Context, id, scope string) (bool, bool, error) {
+	var savedScope string
+	var finalized sql.NullString
+	err := s.db.QueryRowContext(ctx, "SELECT scope,finalized_at FROM raven_capacity_commands WHERE command_id=?", id).Scan(&savedScope, &finalized)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if savedScope != scope {
+		return false, false, ErrCapacityCommand
+	}
+	return true, finalized.Valid, nil
+}
+func (s *Service) FinalizeCapacity(ctx context.Context, id, scope string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var savedScope string
+	if err = tx.QueryRowContext(ctx, "SELECT scope FROM raven_capacity_commands WHERE command_id=?", id).Scan(&savedScope); err != nil {
+		return err
+	}
+	if savedScope != scope {
+		return ErrCapacityCommand
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM raven_capacity_items WHERE id IN(SELECT item_id FROM raven_capacity_pending WHERE command_id=? AND scope=?)", id, scope); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE raven_capacity_commands SET finalized_at=coalesce(finalized_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE command_id=?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
