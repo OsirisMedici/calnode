@@ -3,84 +3,43 @@ package handler
 import (
 	"context"
 	"github.com/calnode/calnode/internal/booking"
+	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/slots"
 	"time"
 )
 
-type ravenOwnedEvent struct {
-	item, scope, session string
-	reserved, event      slots.Interval
-}
-
-func (h *Handler) ravenOwnedEvents(ctx context.Context, host string) ([]ravenOwnedEvent, error) {
-	rows, err := h.db.QueryContext(ctx, `SELECT i.id,i.scope,i.session_key,i.start_at,i.end_at,e.start_at,e.end_at FROM raven_capacity_items i JOIN raven_capacity_keys k ON k.item_id=i.id JOIN raven_external_events e ON e.scope=i.scope AND e.session_key=i.session_key AND e.host=? AND e.state='active' WHERE k.capacity_key=?`, host, "person:"+host)
+// Exclude an exact provider event only while its entire recorded occupancy is
+// still protected by the shared capacity ledger. That ledger handles replacement,
+// class seats and other clients; unrelated provider events are never subtracted.
+func (h *Handler) ravenOwnedEvents(ctx context.Context, host string) ([]calendar.EventExclusion, error) {
+	rows, err := h.db.QueryContext(ctx, `SELECT e.provider,e.calendar_id,e.event_id,i.start_at,i.end_at,e.start_at,e.end_at FROM raven_capacity_items i JOIN raven_capacity_keys k ON k.item_id=i.id JOIN raven_external_events e ON e.scope=i.scope AND e.session_key=i.session_key AND e.host=? AND e.state='active' WHERE k.capacity_key=?`, host, "person:"+host)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []ravenOwnedEvent{}
+	out := []calendar.EventExclusion{}
 	for rows.Next() {
-		var row ravenOwnedEvent
+		var ref calendar.EventExclusion
 		var rs, re, es, ee string
-		if err = rows.Scan(&row.item, &row.scope, &row.session, &rs, &re, &es, &ee); err != nil {
+		if err = rows.Scan(&ref.Provider, &ref.CalendarID, &ref.EventID, &rs, &re, &es, &ee); err != nil {
 			return nil, err
 		}
-		row.reserved.Start, _ = time.Parse(time.RFC3339Nano, rs)
-		row.reserved.End, _ = time.Parse(time.RFC3339Nano, re)
-		row.event.Start, _ = time.Parse(time.RFC3339Nano, es)
-		row.event.End, _ = time.Parse(time.RFC3339Nano, ee)
-		out = append(out, row)
+		reservedStart, e1 := time.Parse(time.RFC3339Nano, rs)
+		reservedEnd, e2 := time.Parse(time.RFC3339Nano, re)
+		eventStart, e3 := time.Parse(time.RFC3339Nano, es)
+		eventEnd, e4 := time.Parse(time.RFC3339Nano, ee)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || !eventEnd.After(eventStart) || eventStart.Before(reservedStart) || eventEnd.After(reservedEnd) {
+			continue
+		}
+		ref.Start, ref.End = eventStart, eventEnd
+		out = append(out, ref)
 	}
 	return out, rows.Err()
 }
 
-// Exclude only the provider event belonging to this replacement or class session.
-// Another client's reservations remain conflicts in the atomic capacity ledger.
-func ravenBusyConflicts(busy []slots.Interval, item booking.CapacityItem, command booking.CapacityCommand, owned []ravenOwnedEvent) bool {
-	allowed := []slots.Interval{}
-	for _, row := range owned {
-		if row.scope != command.Scope {
-			continue
-		}
-		replace := false
-		for _, id := range command.Replace {
-			if row.item == id {
-				replace = true
-				break
-			}
-		}
-		if replace || (row.session == item.Session && row.reserved.Start.Equal(item.Start) && row.reserved.End.Equal(item.End)) {
-			allowed = append(allowed, row.event)
-		}
-	}
+func ravenBusyConflicts(busy []slots.Interval, item booking.CapacityItem) bool {
 	for _, interval := range busy {
-		if !interval.Start.Before(item.End) || !interval.End.After(item.Start) {
-			continue
-		}
-		if interval.Start.Before(item.Start) {
-			interval.Start = item.Start
-		}
-		if interval.End.After(item.End) {
-			interval.End = item.End
-		}
-		remaining := []slots.Interval{interval}
-		for _, exclude := range allowed {
-			next := []slots.Interval{}
-			for _, part := range remaining {
-				if !exclude.Start.Before(part.End) || !exclude.End.After(part.Start) {
-					next = append(next, part)
-					continue
-				}
-				if exclude.Start.After(part.Start) {
-					next = append(next, slots.Interval{Start: part.Start, End: exclude.Start})
-				}
-				if exclude.End.Before(part.End) {
-					next = append(next, slots.Interval{Start: exclude.End, End: part.End})
-				}
-			}
-			remaining = next
-		}
-		if len(remaining) > 0 {
+		if interval.Start.Before(item.End) && interval.End.After(item.Start) {
 			return true
 		}
 	}
