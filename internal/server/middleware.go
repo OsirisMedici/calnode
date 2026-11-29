@@ -236,6 +236,24 @@ func RateLimit(limit int, period time.Duration) func(http.HandlerFunc) http.Hand
 	}
 }
 
+// APIOrPublicLimit keeps anonymous booking limits independent from authenticated
+// integrations sharing a server IP. A credential header never grants a bypass:
+// RequireAuth must validate it, and the API lane has its own bounded IP quota.
+// Cookie-only browser calls keep the original public limits.
+func APIOrPublicLimit(auth, publicLimit, apiLimit func(http.HandlerFunc) http.HandlerFunc) func(http.HandlerFunc) http.HandlerFunc {
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		public := publicLimit(next)
+		api := apiLimit(auth(next))
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" {
+				api(w, r)
+				return
+			}
+			public(w, r)
+		}
+	}
+}
+
 type rlWindow struct {
 	count     int
 	expiresAt time.Time

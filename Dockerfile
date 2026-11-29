@@ -7,25 +7,17 @@
 # ── Frontend build stage ───────────────────────────────────────────────────────
 # Built for the BUILD platform, not the target: the output is static JS/CSS that is
 # identical for every architecture. Without this pin a multi-arch build (buildx:
-# linux/amd64,linux/arm64) runs pnpm install and pnpm build a second time under QEMU
+# linux/amd64,linux/arm64) runs the frontend build a second time under QEMU
 # for arm64, which is slow and occasionally hangs for hours.
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:8996bb5821d62a8fd9bb27c1cb07462f3fdce6e47d640c6a881ead0b064ce216 AS frontend-builder
-
-# Pin pnpm to the version in package.json's `packageManager` field (not @latest)
-# so CI builds are reproducible and match the committed lockfile.
-#
-# Installed with npm, not corepack: Node 25+ no longer bundles corepack, so
-# `corepack enable` fails on node:26-alpine with "corepack: not found". Installing
-# the pinned version directly keeps the same guarantee without that dependency.
-RUN npm install -g pnpm@10.32.1
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS frontend-builder
 
 WORKDIR /app
 
-COPY frontend/package.json frontend/pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+COPY frontend/package.json frontend/bun.lock ./
+RUN bun ci --ignore-scripts
 
 COPY frontend/ .
-RUN pnpm build
+RUN bun --bun run build
 
 # ── Go build stage ─────────────────────────────────────────────────────────────
 # Also the BUILD platform. CGO is disabled, so Go cross-compiles natively to the
