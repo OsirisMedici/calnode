@@ -1,7 +1,7 @@
 .PHONY: frontend backend build i18n-coverage
 
 frontend:
-	cd frontend && pnpm install && pnpm build
+	cd frontend && bun ci --ignore-scripts && bun --bun run build
 
 backend: frontend
 	go build -o calnode ./cmd/calnode

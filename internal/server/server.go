@@ -500,7 +500,9 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 
 	// unthrottled is a CPU + API-quota abuse vector on an openly-public page.
 	slotsRL := RateLimit(60, time.Minute)
-	mux.HandleFunc("GET /v1/event-types/{slug}/slots", cors(slotsRL(h.GetSlots)))
+	bookingAPIRL := RateLimit(600, time.Minute)
+	slotsLimit := APIOrPublicLimit(h.RequireAuth, slotsRL, bookingAPIRL)
+	mux.HandleFunc("GET /v1/event-types/{slug}/slots", cors(slotsLimit(h.GetSlots)))
 
 	// Conversational booking assistant (optional AI; public, anonymous → tighter limit).
 	assistantRL := RateLimit(15, time.Minute)
@@ -515,13 +517,14 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("DELETE /v1/event-types/{slug}/questions/{id}", h.RequireAuth(h.DeleteQuestion))
 
 	bookingRL := RateLimit(20, time.Minute)
+	bookingLimit := APIOrPublicLimit(h.RequireAuth, bookingRL, bookingAPIRL)
 	manageRL := RateLimit(30, time.Minute)
 
 	// Bookings — public create is CORS-enabled for the widget; the JSON body makes it
 	// a non-simple request, so the OPTIONS preflight is handled too.
-	mux.HandleFunc("POST /v1/bookings", cors(bookingRL(h.CreateBooking)))
+	mux.HandleFunc("POST /v1/bookings", cors(bookingLimit(h.CreateBooking)))
 	mux.HandleFunc("OPTIONS /v1/bookings", cors(func(http.ResponseWriter, *http.Request) {}))
-	mux.HandleFunc("GET /v1/bookings/{id}", bookingRL(h.GetBooking))
+	mux.HandleFunc("GET /v1/bookings/{id}", bookingLimit(h.GetBooking))
 	mux.HandleFunc("GET /v1/bookings", h.RequireAuth(h.ListBookings))
 	mux.HandleFunc("POST /v1/bookings/{id}/cancel", h.RequireAuth(h.CancelBooking))
 	mux.HandleFunc("PATCH /v1/bookings/{id}/reschedule", h.RequireAuth(h.RescheduleBooking))
