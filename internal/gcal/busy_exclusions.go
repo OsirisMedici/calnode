@@ -108,7 +108,9 @@ func (c *Client) eventBusy(ctx context.Context, hc *http.Client, calendarID stri
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				return nil, fmt.Errorf("gcal: event availability status %d, close response: %w", resp.StatusCode, closeErr)
+			}
 			return nil, fmt.Errorf("gcal: event availability status %d", resp.StatusCode)
 		}
 		var data struct {
@@ -127,9 +129,12 @@ func (c *Client) eventBusy(ctx context.Context, hc *http.Client, calendarID stri
 			} `json:"items"`
 		}
 		err = json.NewDecoder(resp.Body).Decode(&data)
-		resp.Body.Close()
+		closeErr := resp.Body.Close()
 		if err != nil {
 			return nil, err
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("gcal: close event availability response: %w", closeErr)
 		}
 		for _, event := range data.Items {
 			if event.Status == "cancelled" || event.Transparency == "transparent" {
