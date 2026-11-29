@@ -317,6 +317,17 @@ const bookingColumns = `id, event_type_id, host_id, start_at, end_at, status,
 // excludeBookingID excludes the booking being modified from its own overlap check
 // (Reschedule/ReassignHost); pass "" when there's no booking yet to exclude (Create).
 func hostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, excludeBookingID string) (bool, error) {
+	reserved, err := ravenHostBusy(ctx, tx, hostID, start, end, "", "")
+	if err != nil {
+		return false, err
+	}
+	if reserved {
+		return true, nil
+	}
+	return nativeHostBusy(ctx, tx, hostID, start, end, excludeBookingID)
+}
+
+func nativeHostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, excludeBookingID string) (bool, error) {
 	var n int
 	err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM bookings b
@@ -330,7 +341,7 @@ func hostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, excludeBookin
             WHERE checked.user_id = ? AND checked.check_conflicts = 1
               AND destination.user_id = bh.user_id AND destination.is_destination = 1
         )) AND b.status != 'cancelled' AND b.id != ?
-		  AND b.start_at < ? AND b.end_at > ?`,
+		  AND julianday(b.start_at) < julianday(?) AND julianday(b.end_at) > julianday(?)`,
 		hostID, hostID, excludeBookingID, end, start).Scan(&n)
 	return n > 0, err
 }

@@ -403,6 +403,12 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("POST /v1/invites/{token}/claim", inviteRL(h.ClaimInvite))
 
 	// Users
+	mux.HandleFunc("POST /v1/raven/capacity", h.RequireAuth(h.RavenCapacity))
+	mux.HandleFunc("POST /v1/raven/availability", h.RequireAuth(h.RavenAvailability))
+	mux.HandleFunc("POST /v1/raven/status", h.RequireAuth(h.RavenProviderStatus))
+	mux.HandleFunc("POST /v1/raven/connect", h.RequireAuth(h.RavenConnectProvider))
+	mux.HandleFunc("POST /v1/raven/disconnect", h.RequireAuth(h.RavenDisconnectProvider))
+	mux.HandleFunc("POST /v1/raven/hosts", h.RequireAuth(h.ProvisionRavenHost))
 	mux.HandleFunc("GET /v1/users", h.RequireAuth(h.ListUsers))
 	mux.HandleFunc("DELETE /v1/users/{id}", h.RequireAuth(h.DeleteUser))
 	mux.HandleFunc("PATCH /v1/users/{id}/role", h.RequireAuth(h.SetUserRole))
