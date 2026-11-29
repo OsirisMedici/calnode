@@ -50,7 +50,7 @@ func TestRavenNotificationReceiptsNeverClaimNoopOrRepeatUncertainMail(t *testing
 			t.Fatal(code, status)
 		}
 	}
-	if strings.Contains(sender.last.HTML, "<script>") || !strings.Contains(sender.last.HTML, "&lt;script&gt;") || strings.Contains(sender.last.Text, "<script>") || sender.last.Subject != "Raven appointment update" {
+	if strings.Contains(sender.last.HTML, "<script>") || !strings.Contains(sender.last.HTML, "&lt;script&gt;") || sender.last.Text != "<script>alert(1)</script> & meeting" || sender.last.Subject != "Appointment" {
 		t.Fatal("notification content was not escaped")
 	}
 	if sender.calls != 1 {
