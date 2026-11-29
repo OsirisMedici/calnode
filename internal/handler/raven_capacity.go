@@ -160,7 +160,6 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	busyByHost := map[string][]slots.Interval{}
-	ownedByHost := map[string][]ravenOwnedEvent{}
 	for host, window := range ranges {
 		var count int
 		if h.db.QueryRowContext(r.Context(), "SELECT count(*) FROM users WHERE id=? AND archived_at IS NULL", host).Scan(&count) != nil || count != 1 {
@@ -168,18 +167,17 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if cal := h.getCal(); cal != nil {
-			busy, err := cal.FreeBusy(r.Context(), host, window.start, window.end)
-			if err != nil {
-				h.writeError(w, 503, "provider availability unavailable")
-				return
-			}
-			busyByHost[host] = busy
 			owned, err := h.ravenOwnedEvents(r.Context(), host)
 			if err != nil {
 				h.writeError(w, 503, "provider event state unavailable")
 				return
 			}
-			ownedByHost[host] = owned
+			busy, err := cal.FreeBusyExcluding(r.Context(), host, window.start, window.end, owned)
+			if err != nil {
+				h.writeError(w, 503, "provider availability unavailable")
+				return
+			}
+			busyByHost[host] = busy
 		}
 	}
 	for _, command := range input.Candidates {
@@ -189,7 +187,7 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 			for _, key := range item.Keys {
 				if strings.HasPrefix(key.Key, "person:") {
 					host := strings.TrimPrefix(key.Key, "person:")
-					if ravenBusyConflicts(busyByHost[host], item, command, ownedByHost[host]) {
+					if ravenBusyConflicts(busyByHost[host], item) {
 						free = false
 					}
 				}
@@ -257,17 +255,17 @@ func (h *Handler) RavenCapacity(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if cal := h.getCal(); cal != nil && command.Scope != "raven-native" {
-				busy, err := cal.FreeBusy(r.Context(), host, item.Start, item.End)
-				if err != nil {
-					h.writeError(w, 503, "provider availability unavailable")
-					return
-				}
 				owned, err := h.ravenOwnedEvents(r.Context(), host)
 				if err != nil {
 					h.writeError(w, 503, "provider event state unavailable")
 					return
 				}
-				if ravenBusyConflicts(busy, item, command, owned) {
+				busy, err := cal.FreeBusyExcluding(r.Context(), host, item.Start, item.End, owned)
+				if err != nil {
+					h.writeError(w, 503, "provider availability unavailable")
+					return
+				}
+				if ravenBusyConflicts(busy, item) {
 					h.writeError(w, 409, "time unavailable")
 					return
 				}
