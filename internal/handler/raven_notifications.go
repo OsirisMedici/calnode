@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"github.com/calnode/calnode/internal/mailer"
+	"html"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -84,7 +85,11 @@ func (h *Handler) RavenNotification(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, 200, map[string]string{"status": "pending"})
 		return
 	}
-	message := mailer.Message{To: []string{input.To}, Subject: input.Subject, Text: input.Text}
+	// Treat the private RPC's content as text, including in HTML-capable clients.
+	// A constant envelope subject keeps caller input out of email headers.
+	message := mailer.Message{To: []string{input.To}, Subject: "Raven appointment update",
+		Text: html.EscapeString(input.Subject + "\n\n" + input.Text),
+		HTML: "<h2>" + html.EscapeString(input.Subject) + "</h2><pre style=\"white-space:pre-wrap;font-family:inherit\">" + html.EscapeString(input.Text) + "</pre>"}
 	if input.ICS != "" {
 		message.Attachments = []mailer.Attachment{{Filename: "appointment.ics", ContentType: "text/calendar; charset=utf-8; method=PUBLISH", Content: []byte(input.ICS)}}
 	}

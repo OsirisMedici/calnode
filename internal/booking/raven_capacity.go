@@ -211,7 +211,13 @@ func (s *Service) ReserveCapacity(ctx context.Context, command CapacityCommand) 
 				return result, ErrDoubleBooked
 			}
 		}
-		var existing int;if err=tx.QueryRowContext(ctx,"SELECT count(*) FROM raven_capacity_items WHERE id=?",item.ID).Scan(&existing);err!=nil{return result,err};if existing!=0{return result,ErrCapacityCommand}
+		var existing int
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM raven_capacity_items WHERE id=?", item.ID).Scan(&existing); err != nil {
+			return result, err
+		}
+		if existing != 0 {
+			return result, ErrCapacityCommand
+		}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO raven_capacity_items(id,scope,session_key,seat_limit,start_at,end_at) VALUES(?,?,?,?,?,?)", item.ID, command.Scope, item.Session, item.SeatLimit, start, end); err != nil {
 			return result, fmt.Errorf("capacity insert: %w", err)
 		}

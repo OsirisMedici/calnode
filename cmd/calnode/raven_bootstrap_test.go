@@ -16,12 +16,18 @@ func TestRavenBootstrapPrivateAndIdempotent(t *testing.T) {
 	if err = db.Migrate(database); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "credentials.json")
-	if err = bootstrapRaven(database, path); err != nil {
+	directory := t.TempDir()
+	path := filepath.Join(directory, ravenCredentialsFile)
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err = bootstrapRaven(database, root); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := os.ReadFile(path)
-	if err = bootstrapRaven(database, path); err != nil {
+	if err = bootstrapRaven(database, root); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := os.ReadFile(path)
@@ -35,7 +41,29 @@ func TestRavenBootstrapPrivateAndIdempotent(t *testing.T) {
 	if err = os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if bootstrapRaven(database, path) == nil {
+	if bootstrapRaven(database, root) == nil {
 		t.Fatal("world-readable credentials accepted")
+	}
+}
+
+func TestRavenBootstrapRejectsSymlinkAndArbitraryOutput(t *testing.T) {
+	directory := t.TempDir()
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	target := filepath.Join(t.TempDir(), "outside.json")
+	if err = os.WriteFile(target, []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(target, filepath.Join(directory, ravenCredentialsFile)); err != nil {
+		t.Fatal(err)
+	}
+	if bootstrapRaven(nil, root) == nil {
+		t.Fatal("symlink accepted")
+	}
+	if initializeRaven([]string{target}) == nil {
+		t.Fatal("arbitrary output accepted")
 	}
 }

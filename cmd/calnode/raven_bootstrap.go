@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,11 +19,16 @@ import (
 
 // The key is written once to a private file, never stdout or a command argument.
 // This identity cannot sign in and its key cannot access the normal admin API.
-func bootstrapRaven(database *sql.DB, path string) error {
-	if existing, err := os.ReadFile(path); err == nil {
-		info, err := os.Stat(path)
-		if err != nil || info.Mode().Perm()&0077 != 0 {
+const ravenCredentialsFile = "raven-service.json"
+
+func bootstrapRaven(database *sql.DB, root *os.Root) (resultErr error) {
+	if info, err := root.Lstat(ravenCredentialsFile); err == nil {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 			return fmt.Errorf("credentials must be private")
+		}
+		existing, err := root.ReadFile(ravenCredentialsFile)
+		if err != nil {
+			return err
 		}
 		keys := map[string]string{}
 		if json.Unmarshal(existing, &keys) != nil || len(keys) != 1 {
@@ -39,9 +45,6 @@ func bootstrapRaven(database *sql.DB, path string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return err
@@ -53,22 +56,29 @@ func bootstrapRaven(database *sql.DB, path string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 	if _, err = tx.Exec("INSERT INTO users(id,email,name,is_admin,email_login) VALUES(?,?,?,1,0)", person, "raven-service-"+person+"@scheduling.invalid", "Raven scheduling service"); err != nil {
 		return err
 	}
 	if _, err = tx.Exec("INSERT INTO api_keys(id,user_id,name,key_hash,raven_only) VALUES(?,?,?,?,1)", uid.New(), person, "Private Raven scheduling", hex.EncodeToString(digest[:])); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	file, err := root.OpenFile(ravenCredentialsFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	saved := false
+	closed := false
 	defer func() {
-		file.Close()
+		if !closed {
+			resultErr = errors.Join(resultErr, file.Close())
+		}
 		if !saved {
-			os.Remove(path)
+			resultErr = errors.Join(resultErr, root.Remove(ravenCredentialsFile))
 		}
 	}()
 	if err = json.NewEncoder(file).Encode(map[string]string{person: key}); err != nil {
@@ -77,26 +87,49 @@ func bootstrapRaven(database *sql.DB, path string) error {
 	if err = file.Sync(); err != nil {
 		return err
 	}
+	closeErr := file.Close()
+	closed = true
+	if closeErr != nil {
+		return closeErr
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
 	saved = true
 	return nil
 }
-func runRavenBootstrap(args []string) {
+
+// Credential output is fixed beneath DATA_DIR. Arbitrary output paths are refused.
+func initializeRaven(args []string) (resultErr error) {
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: calnode raven-bootstrap <private-credentials-file>")
-		os.Exit(1)
+		return fmt.Errorf("usage: calnode raven-bootstrap <DATA_DIR>/raven-service.json")
 	}
-	database, err := db.Open(config.Load().DatabaseURL)
-	if err == nil {
-		defer database.Close()
-		err = db.Migrate(database)
-	}
-	if err == nil {
-		err = bootstrapRaven(database, args[0])
-	}
+	cfg := config.Load()
+	expected, err := filepath.Abs(filepath.Join(cfg.DataDir, ravenCredentialsFile))
 	if err != nil {
+		return err
+	}
+	requested, err := filepath.Abs(args[0])
+	if err != nil || requested != expected {
+		return fmt.Errorf("credentials must be DATA_DIR/raven-service.json")
+	}
+	root, err := os.OpenRoot(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	database, err := db.Open(cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, database.Close()) }()
+	if err = db.Migrate(database); err != nil {
+		return err
+	}
+	return bootstrapRaven(database, root)
+}
+func runRavenBootstrap(args []string) {
+	if err := initializeRaven(args); err != nil {
 		fmt.Fprintln(os.Stderr, "Raven service initialization failed:", err)
 		os.Exit(1)
 	}

@@ -46,9 +46,12 @@ func TestRavenNotificationReceiptsNeverClaimNoopOrRepeatUncertainMail(t *testing
 	sender := &ravenReceiptMailer{}
 	h.SetMailer(sender, "https://raven.example.invalid")
 	for range 2 {
-		if code, status := send("accepted", "Hello"); code != 200 || status != "accepted" {
+		if code, status := send("accepted", "<script>alert(1)</script> & meeting"); code != 200 || status != "accepted" {
 			t.Fatal(code, status)
 		}
+	}
+	if strings.Contains(sender.last.HTML, "<script>") || !strings.Contains(sender.last.HTML, "&lt;script&gt;") || strings.Contains(sender.last.Text, "<script>") || sender.last.Subject != "Raven appointment update" {
+		t.Fatal("notification content was not escaped")
 	}
 	if sender.calls != 1 {
 		t.Fatal("same receipt sent twice")
