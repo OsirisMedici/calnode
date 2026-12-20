@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/slots"
 )
 
@@ -34,6 +35,10 @@ const calendarQueryTmpl = `<?xml version="1.0" encoding="utf-8"?>
 // connected with check_conflicts = 1. Each account is queried with a CalDAV calendar-query
 // REPORT; transparent and cancelled events don't block.
 func (c *Client) FreeBusy(ctx context.Context, userID string, from, to time.Time) ([]slots.Interval, error) {
+	return c.FreeBusyExcluding(ctx, userID, from, to, nil)
+}
+
+func (c *Client) FreeBusyExcluding(ctx context.Context, userID string, from, to time.Time, refs []calendar.EventExclusion) ([]slots.Interval, error) {
 	conns, err := c.conflictConns(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -44,7 +49,7 @@ func (c *Client) FreeBusy(ctx context.Context, userID string, from, to time.Time
 	body := fmt.Sprintf(calendarQueryTmpl, icsUTC(from), icsUTC(to))
 	var out []slots.Interval
 	for _, cn := range conns {
-		iv, err := c.freeBusyForConn(ctx, cn, body)
+		iv, err := c.freeBusyForConnExcluding(ctx, cn, body, refs)
 		if err != nil {
 			return nil, err
 		}
@@ -55,6 +60,10 @@ func (c *Client) FreeBusy(ctx context.Context, userID string, from, to time.Time
 
 // freeBusyForConn runs the REPORT against one calendar collection and parses the busy intervals.
 func (c *Client) freeBusyForConn(ctx context.Context, cn conn, body string) ([]slots.Interval, error) {
+	return c.freeBusyForConnExcluding(ctx, cn, body, nil)
+}
+
+func (c *Client) freeBusyForConnExcluding(ctx context.Context, cn conn, body string, refs []calendar.EventExclusion) ([]slots.Interval, error) {
 	status, b, _, err := c.do(ctx, "REPORT", cn.calURL, cn.username, cn.password, "1", body)
 	if err != nil {
 		return nil, err
@@ -66,6 +75,12 @@ func (c *Client) freeBusyForConn(ctx context.Context, cn conn, body string) ([]s
 	if err := xml.Unmarshal(b, &ms); err != nil {
 		return nil, fmt.Errorf("caldav: parse REPORT response: %w", err)
 	}
+	var selected []calendar.EventExclusion
+	for _, ref := range refs {
+		if ref.Provider == "caldav" {
+			selected = append(selected, ref)
+		}
+	}
 	var out []slots.Interval
 	for _, r := range ms.Responses {
 		data := strings.TrimSpace(r.okProp().CalendarData)
@@ -74,6 +89,9 @@ func (c *Client) freeBusyForConn(ctx context.Context, cn conn, body string) ([]s
 		}
 		for _, ev := range parseVEvents(data) {
 			if ev.transparent || ev.cancelled || ev.start.IsZero() || !ev.end.After(ev.start) {
+				continue
+			}
+			if calendar.ExcludesBusyEvent(selected, cn.calURL, resolveRef(cn.calURL, r.Href), ev.start, ev.end) {
 				continue
 			}
 			out = append(out, slots.Interval{Start: ev.start, End: ev.end})

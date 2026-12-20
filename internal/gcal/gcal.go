@@ -221,8 +221,9 @@ func (c *Client) httpClient(ctx context.Context, userID string, checkConflicts, 
 // fbConn is one conflict-check connection's authorized client + the calendar ids to check
 // (the account's selected sub-calendars, or its single bound calendar when unselected).
 type fbConn struct {
-	hc     *http.Client
-	calIDs []string
+	hc           *http.Client
+	calIDs       []string
+	accountEmail string
 }
 
 func (c *Client) freeBusyConnections(ctx context.Context, userID string) ([]fbConn, error) {
@@ -262,7 +263,7 @@ func (c *Client) freeBusyConnections(ctx context.Context, userID string) ([]fbCo
 		if err != nil {
 			return nil, fmt.Errorf("gcal: load conflict calendar credentials: %w", err)
 		}
-		conns = append(conns, fbConn{hc: hc, calIDs: calIDs})
+		conns = append(conns, fbConn{hc: hc, calIDs: calIDs, accountEmail: d.accountEmail})
 	}
 	return conns, nil
 }

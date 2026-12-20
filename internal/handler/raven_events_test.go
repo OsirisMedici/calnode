@@ -15,11 +15,16 @@ import (
 	"time"
 )
 
+type testBusyEvent struct {
+	ID string
+	slots.Interval
+}
+
 type ravenEventProvider struct {
 	inviteProvider
 	updates, cancels int
 	createErr        error
-	busy             []slots.Interval
+	busy             []testBusyEvent
 }
 
 func (p *ravenEventProvider) CreateEvent(ctx context.Context, host string, params calendar.CreateEventParams) (string, string, string, error) {
@@ -38,7 +43,20 @@ func (p *ravenEventProvider) CancelEvent(context.Context, string, string, string
 	return nil
 }
 func (p *ravenEventProvider) FreeBusy(context.Context, string, time.Time, time.Time) ([]slots.Interval, error) {
-	return p.busy, nil
+	var out []slots.Interval
+	for _, event := range p.busy {
+		out = append(out, event.Interval)
+	}
+	return out, nil
+}
+func (p *ravenEventProvider) FreeBusyExcluding(_ context.Context, _ string, _, _ time.Time, refs []calendar.EventExclusion) ([]slots.Interval, error) {
+	var out []slots.Interval
+	for _, event := range p.busy {
+		if !calendar.ExcludesBusyEvent(refs, "primary", event.ID, event.Start, event.End) {
+			out = append(out, event.Interval)
+		}
+	}
+	return out, nil
 }
 func (p *ravenEventProvider) ListCalendars(context.Context, string, string) ([]calendar.CalendarInfo, error) {
 	return []calendar.CalendarInfo{{ID: "primary", Name: "Work", Primary: true, Writable: true}, {ID: "readonly", Name: "Shared", Writable: false}}, nil
@@ -88,14 +106,29 @@ func TestRavenEventsDurableLifecycleAndOwnBusyExclusion(t *testing.T) {
 	if code, _ := ravenJSON(t, f, f.h.RavenEvent, "/v1/raven/events", first); code != 409 {
 		t.Fatal("changed effect key", code)
 	}
-	p.busy = []slots.Interval{{Start: start, End: end}, {Start: end.Add(15 * time.Minute), End: end.Add(20 * time.Minute)}}
+	p.busy = []testBusyEvent{{"evt-1", slots.Interval{Start: start, End: end}}, {"external", slots.Interval{Start: end.Add(15 * time.Minute), End: end.Add(20 * time.Minute)}}}
 	item.Start = start.Add(30 * time.Minute)
 	item.End = end.Add(30 * time.Minute)
 	moved := booking.CapacityCommand{ID: uid.New(), Scope: command.Scope, Replace: []string{item.ID}, Items: []booking.CapacityItem{item}, RetainReplaced: true}
 	if code, _ := ravenJSON(t, f, f.h.RavenCapacity, "/v1/raven/capacity", moved); code != 409 {
 		t.Fatal("unrelated external conflict ignored", code)
 	}
+	// A distinct external event entirely inside the owned event used to be
+	// erased by interval subtraction, allowing an overlapping reschedule.
+	p.busy[1].Interval = slots.Interval{Start: start.Add(40 * time.Minute), End: start.Add(50 * time.Minute)}
+	if code, _ := ravenJSON(t, f, f.h.RavenCapacity, "/v1/raven/capacity", moved); code != 409 {
+		t.Fatal("nested external event was hidden", code)
+	}
+	if code, result := ravenJSON(t, f, f.h.RavenAvailability, "/v1/raven/availability", map[string]any{"candidates": []booking.CapacityCommand{moved}}); code != 200 || result["available"].([]any)[0] != false {
+		t.Fatal("nested conflict advertised available", code, result)
+	}
 	p.busy = p.busy[:1]
+	foreignItem := item
+	foreignItem.ID = "raven:foreign"
+	foreign := booking.CapacityCommand{ID: uid.New(), Scope: "client-b", Items: []booking.CapacityItem{foreignItem}, RetainReplaced: true}
+	if code, _ := ravenJSON(t, f, f.h.RavenCapacity, "/v1/raven/capacity", foreign); code != 409 {
+		t.Fatal("provider event exclusion bypassed another client's ledger", code)
+	}
 	if code, r := ravenJSON(t, f, f.h.RavenCapacity, "/v1/raven/capacity", moved); code != 200 {
 		t.Fatal("own calendar event blocked reschedule", code, r)
 	}
@@ -191,7 +224,7 @@ func TestRavenClassEventPersistsUntilLastSeatIsCancelled(t *testing.T) {
 	if code, r := ravenJSON(t, f, f.h.RavenEvent, "/v1/raven/events", effect(command, first.ID, false)); code != 200 || r["status"] != "synced" {
 		t.Fatal(code, r)
 	}
-	p.busy = []slots.Interval{{Start: start, End: end}}
+	p.busy = []testBusyEvent{{"evt-1", slots.Interval{Start: start, End: end}}}
 	second := first
 	second.ID = "raven:seat-2"
 	next := booking.CapacityCommand{ID: uid.New(), Scope: command.Scope, Items: []booking.CapacityItem{second}}
