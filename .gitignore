@@ -19,6 +19,7 @@ dist/
 /graphify-out/
 
 # Data (local dev DB)
+.local/
 calnode-data/
 data/
 data-demo/

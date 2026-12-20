@@ -21,6 +21,7 @@ import (
 )
 
 type Handler struct {
+	ravenCalendarMu   sync.RWMutex
 	db                *sql.DB
 	logger            *slog.Logger
 	bookingSvc        *booking.Service

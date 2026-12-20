@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/slots"
 )
 
@@ -27,6 +28,7 @@ func (g graphDateTime) parse() (time.Time, error) {
 
 type calendarViewResp struct {
 	Value []struct {
+		ID             string        `json:"id"`
 		Start          graphDateTime `json:"start"`
 		End            graphDateTime `json:"end"`
 		ShowAs         string        `json:"showAs"`
@@ -54,17 +56,48 @@ func (c *Client) FreeBusy(ctx context.Context, userID string, from, to time.Time
 	return out, nil
 }
 
+// FreeBusyExcluding filters exact provider event ids before busy intervals are unioned.
+func (c *Client) FreeBusyExcluding(ctx context.Context, userID string, from, to time.Time, refs []calendar.EventExclusion) ([]slots.Interval, error) {
+	conns, err := c.freeBusyConnections(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	var accounts int
+	if err := c.db.QueryRowContext(ctx, "SELECT count(*) FROM calendar_connections WHERE user_id=? AND provider='microsoft'", userID).Scan(&accounts); err != nil {
+		return nil, err
+	}
+	var selected []calendar.EventExclusion
+	for _, ref := range refs {
+		if ref.Provider == "microsoft" && (ref.CalendarID != "primary" || accounts == 1) {
+			selected = append(selected, ref)
+		}
+	}
+	var out []slots.Interval
+	for _, fc := range conns {
+		busy, err := c.freeBusyForConnExcluding(ctx, fc, from, to, selected)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, busy...)
+	}
+	return out, nil
+}
+
 // freeBusyForConn reads every selected calendar of one account for busy intervals in [from, to),
 // unioning them. Unconfigured accounts read the default calendar view (/me/calendarView);
 // picker-selected calendars read /me/calendars/{id}/calendarView.
 func (c *Client) freeBusyForConn(ctx context.Context, fc msFBConn, from, to time.Time) ([]slots.Interval, error) {
+	return c.freeBusyForConnExcluding(ctx, fc, from, to, nil)
+}
+
+func (c *Client) freeBusyForConnExcluding(ctx context.Context, fc msFBConn, from, to time.Time, refs []calendar.EventExclusion) ([]slots.Interval, error) {
 	var out []slots.Interval
 	if fc.useDefault {
-		return c.calendarView(ctx, fc.hc, c.apiBase+"/me/calendarView", from, to)
+		return c.calendarViewExcluding(ctx, fc.hc, c.apiBase+"/me/calendarView", from, to, fc.calIDs[0], refs)
 	}
 	for _, calID := range fc.calIDs {
 		base := c.apiBase + "/me/calendars/" + url.PathEscape(calID) + "/calendarView"
-		iv, err := c.calendarView(ctx, fc.hc, base, from, to)
+		iv, err := c.calendarViewExcluding(ctx, fc.hc, base, from, to, calID, refs)
 		if err != nil {
 			return nil, err
 		}
@@ -76,17 +109,26 @@ func (c *Client) freeBusyForConn(ctx context.Context, fc msFBConn, from, to time
 // calendarView pages through one calendar-view endpoint (base URL, no query string) and returns
 // its busy intervals in [from, to).
 func (c *Client) calendarView(ctx context.Context, hc *http.Client, base string, from, to time.Time) ([]slots.Interval, error) {
+	return c.calendarViewExcluding(ctx, hc, base, from, to, "", nil)
+}
+
+func (c *Client) calendarViewExcluding(ctx context.Context, hc *http.Client, base string, from, to time.Time, calendarID string, refs []calendar.EventExclusion) ([]slots.Interval, error) {
 	q := url.Values{}
 	q.Set("startDateTime", from.UTC().Format(time.RFC3339))
 	q.Set("endDateTime", to.UTC().Format(time.RFC3339))
 	// showAs/isCancelled/responseStatus decide whether an entry blocks time at all; see
 	// blocksTime. Graph omits any property not $select-ed, so they must be asked for.
-	q.Set("$select", "start,end,showAs,isCancelled,responseStatus")
+	q.Set("$select", "id,start,end,showAs,isCancelled,responseStatus")
 	q.Set("$top", "200")
 	next := base + "?" + q.Encode()
 
 	var out []slots.Interval
+	seen := map[string]bool{}
 	for next != "" {
+		if seen[next] || len(seen) >= 1000 {
+			return nil, fmt.Errorf("microsoft: incomplete calendar availability")
+		}
+		seen[next] = true
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, next, nil)
 		if err != nil {
 			return nil, fmt.Errorf("microsoft: calendarView request: %w", err)
@@ -118,8 +160,10 @@ func (c *Client) calendarView(ctx context.Context, hc *http.Client, base string,
 			}
 			s, err1 := ev.Start.parse()
 			e, err2 := ev.End.parse()
-			if err1 != nil || err2 != nil {
-				c.logger.Warn("microsoft: skipping unparseable busy interval", "start", ev.Start.DateTime, "end", ev.End.DateTime)
+			if err1 != nil || err2 != nil || !e.After(s) {
+				return nil, fmt.Errorf("microsoft: invalid busy interval")
+			}
+			if calendar.ExcludesBusyEvent(refs, calendarID, ev.ID, s, e) {
 				continue
 			}
 			out = append(out, slots.Interval{Start: s.UTC(), End: e.UTC()})

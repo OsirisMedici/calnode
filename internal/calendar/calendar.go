@@ -375,6 +375,13 @@ func (s *Service) InvitesGuests(ctx context.Context, userID string) bool {
 // booking-time check's deadline. Any provider error still fails the whole call — a
 // partial union would read the unchecked provider's meetings as free time.
 func (s *Service) FreeBusy(ctx context.Context, userID string, from, to time.Time) ([]slots.Interval, error) {
+	return s.FreeBusyExcluding(ctx, userID, from, to, nil)
+}
+
+// FreeBusyExcluding removes only exact identified events whose occupancy remains
+// protected by Raven's atomic capacity ledger. Providers without event identity
+// support keep all busy time rather than making an unsafe interval subtraction.
+func (s *Service) FreeBusyExcluding(ctx context.Context, userID string, from, to time.Time, exclusions []EventExclusion) ([]slots.Interval, error) {
 	type result struct {
 		busy []slots.Interval
 		err  error
@@ -382,7 +389,19 @@ func (s *Service) FreeBusy(ctx context.Context, userID string, from, to time.Tim
 	results := make(chan result, len(s.providers))
 	for _, p := range s.providers {
 		go func(p Provider) {
-			iv, err := p.FreeBusy(ctx, userID, from, to)
+			var refs []EventExclusion
+			for _, ref := range exclusions {
+				if ref.Provider == p.Name() {
+					refs = append(refs, ref)
+				}
+			}
+			var iv []slots.Interval
+			var err error
+			if provider, ok := p.(BusyEventExcluder); ok && len(refs) > 0 {
+				iv, err = provider.FreeBusyExcluding(ctx, userID, from, to, refs)
+			} else {
+				iv, err = p.FreeBusy(ctx, userID, from, to)
+			}
 			results <- result{iv, err}
 		}(p)
 	}

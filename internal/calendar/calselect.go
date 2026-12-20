@@ -101,6 +101,11 @@ func (s *Service) SetAccountCalendars(ctx context.Context, userID, provider, acc
 			break
 		}
 	}
+	if !claimsDest {
+		if _, err := tx.ExecContext(ctx, `UPDATE calendar_connections SET is_destination=0 WHERE user_id=? AND provider=? AND COALESCE(account_email,'')=?`, userID, provider, accountEmail); err != nil {
+			return err
+		}
+	}
 	if claimsDest {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE connection_calendars SET is_destination = 0 WHERE user_id = ?`, userID); err != nil {
