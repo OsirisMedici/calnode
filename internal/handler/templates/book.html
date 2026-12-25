@@ -254,7 +254,8 @@ body {
       <div class="confirm-view">
         <h3>{{call .T "booking_confirmed"}}</h3>
         <p class="when" id="confirm-time"></p>
-        <p class="sub">{{call .T "confirmation_email_sent"}}</p>
+        <p class="sub"></p>
+        <a id="manage-booking" hidden rel="noreferrer">{{call .T "manage_booking_title"}}</a>
       </div>
     </div>
 
@@ -286,8 +287,7 @@ body {
   function t(key) { return I18N[key] || key; } // key itself as a last-resort fallback, matching Locale.T server-side
   let TZ         = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  const maxDate = MAX_DAYS > 0 ? new Date(today.getTime() + MAX_DAYS * 86400000) : null;
+  let { today, maxDate } = BookingLogic.calendarBounds(Date.now(), TZ, MAX_DAYS);
 
   let navYear = today.getFullYear(), navMonth = today.getMonth();
   let pickedDate = null, slotsCache = [], pickedSlot = null;
@@ -405,7 +405,7 @@ body {
     cardEl.classList.toggle('m-cal', s === 'cal');
     cardEl.classList.toggle('m-right', s === 'right');
   }
-  setStep('cal');
+  setStep($('confirm-view').classList.contains('hidden') ? 'cal' : 'right');
 
   // ── Description clamp + "Show more" ─────────────────────────────────────────
   // Clamp to 2 lines only in constrained layouts (where the 3 columns can't fit);
@@ -441,7 +441,13 @@ body {
 
   function dowIndex(date) { return BookingLogic.dowIndex(date); } // 0=Mon…6=Sun
 
+  // A slow month/day response must never replace a newer selection.
+  let monthRequest = 0, dayRequest = 0;
+  $('retry-month').addEventListener('click', () => loadMonthAvailability(navYear, navMonth));
   async function loadMonthAvailability(y, m) {
+    const request = ++monthRequest;
+    $('month-error').hidden = true;
+    slotsByDay = {};
     // Render immediately, treating every in-window day as available, so the
     // calendar paints without waiting on the (network-bound) slots fetch; refine
     // once it returns to grey out days that have no slots.
@@ -451,9 +457,10 @@ body {
     const lastDay = new Date(y, m + 1, 0).getDate();
     const to   = toDateStr(y, m, lastDay);
     try {
-      const r = await fetch(`/v1/event-types/${SLUG}/slots?from=${from}&to=${to}&tz=${encodeURIComponent(TZ)}`);
+      const r = await fetch(`/v1/event-types/${SLUG}/slots?from=${from}&to=${to}&dates=visitor&tz=${encodeURIComponent(TZ)}`);
       if (!r.ok) throw new Error(r.status);
       const data = await r.json();
+      if (request !== monthRequest) return;
       Object.assign(hostMeta, data.hosts || {});
       // Cache the whole month's slots grouped by the SELECTED-timezone day (BookingLogic — tested,
       // and tz-correct: the old new Date().toLocaleDateString keyed off the browser tz) so clicking
@@ -476,6 +483,8 @@ body {
       noticeDates = new Set((data.min_notice && data.min_notice.dates) || []);
       if (data.degraded) slotsDegraded = true;
     } catch {
+      if (request !== monthRequest) return;
+      $('month-error').hidden = false;
       slotsByDay = {};
       availableDates = new Set();
       noticeDates = new Set();
@@ -611,6 +620,7 @@ body {
   }
 
   async function pickDate(ds, y, m, d) {
+    const request = ++dayRequest;
     pickedDate = new Date(y, m, d);
     pickedSlot = null;
     restoreDefaultHosts();
@@ -631,16 +641,25 @@ body {
     // Fallback (clicked before the month load finished): fetch just this day.
     list.innerHTML = `<p class="hint">${t('loading')}</p>`;
     try {
-      const r = await fetch(`/v1/event-types/${SLUG}/slots?from=${ds}&to=${ds}&tz=${encodeURIComponent(TZ)}`);
+      const r = await fetch(`/v1/event-types/${SLUG}/slots?from=${ds}&to=${ds}&dates=visitor&tz=${encodeURIComponent(TZ)}`);
       if (!r.ok) throw new Error(r.status);
       const data = await r.json();
+      if (request !== dayRequest) return;
       Object.assign(hostMeta, data.hosts || {});
       ((data.min_notice && data.min_notice.dates) || []).forEach(k => noticeDates.add(k));
       if (data.degraded) slotsDegraded = true;
       slotsCache = BookingLogic.mergeDaySlots(data.slots, data.taken);
       fillSlots(list, ds);
     } catch {
-      list.innerHTML = `<p class="hint" style="color:#dc2626">${t('could_not_load_times')}</p>`;
+      if (request !== dayRequest) return;
+      list.innerHTML = '<p class="form-error" role="alert"></p>';
+      list.firstChild.textContent = t('could_not_load_times');
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'back-btn';
+      retry.textContent = t('retry');
+      retry.addEventListener('click', () => pickDate(ds, y, m, d));
+      list.appendChild(retry);
     }
   }
 
@@ -674,14 +693,17 @@ body {
   $('cal-back-btn').addEventListener('click', () => setStep('cal'));
 
   // ── Booking form ──────────────────────────────────────────────────────────
+  // Keep attempts in memory only. A network retry of the same form must
+  // replay the original booking instead of trying to reserve the slot twice.
+  let attempt;
   $('booking-form').addEventListener('submit', async e => {
     e.preventDefault();
-    if (!pickedSlot) return;
+    if (!pickedSlot || $('submit-btn').disabled) return;
     const form  = e.target;
     const btn   = $('submit-btn');
     const errEl = $('form-error');
 
-    if (!form.name.value.trim() || !form.email.value.trim()) {
+    if (!form.name.value.trim() || !form.email.value.trim() || !form.email.validity.valid) {
       errEl.textContent = t('required_fields_error');
       return;
     }
@@ -710,29 +732,43 @@ body {
       answers.push({ question_id: el.dataset.qid, value });
     }
 
+    cardEl.inert = true;
     btn.disabled = true; btn.textContent = t('confirming'); errEl.textContent = '';
 
     try {
-      const r = await fetch('/v1/bookings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          event_type_slug: SLUG,
-          start_at: pickedSlot.start,
-          name: form.name.value.trim(),
-          email: form.email.value.trim(),
-          phone: form.elements.phone?.value.trim() || "",
-          timezone: TZ,
-          language: LOCALE,
-          hp_extra: form.hp_extra.value,
-          answers,
-        }),
+      const body = JSON.stringify({
+        event_type_slug: SLUG,
+        start_at: pickedSlot.start,
+        name: form.name.value.trim(),
+        email: form.email.value.trim(),
+        phone: form.elements.phone?.value.trim() || "",
+        timezone: TZ,
+        language: LOCALE,
+        hp_extra: form.hp_extra.value,
+        answers,
       });
-
+      if (!attempt || attempt.body !== body) {
+        attempt = { body, key: 'guest-' + crypto.getRandomValues(new Uint32Array(4)).join('-') };
+      }
+      const headers = { 'Content-Type': 'application/json', 'Idempotency-Key': attempt.key };
+      {{if not (or .HeadHTML .GTMContainerID .GA4MeasurementID)}}
+      headers['X-Calnode-Manage'] = '1';
+      {{end}}
+      const r = await fetch('/v1/bookings', { method: 'POST', headers, body });
       if (r.status === 409) {
-        errEl.textContent = t('slot_taken_error');
-        const ds = toDateStr(pickedDate.getFullYear(), pickedDate.getMonth(), pickedDate.getDate());
-        await pickDate(ds, pickedDate.getFullYear(), pickedDate.getMonth(), pickedDate.getDate());
+        const data = await r.json().catch(() => ({}));
+        if (data.code === 'booking_pending') {
+          errEl.textContent = t('booking_pending');
+        } else {
+          const ds = toDateStr(pickedDate.getFullYear(), pickedDate.getMonth(), pickedDate.getDate());
+          delete slotsByDay[ds];
+          await pickDate(ds, pickedDate.getFullYear(), pickedDate.getMonth(), pickedDate.getDate());
+          const note = document.createElement('p');
+          note.className = 'hint';
+          note.setAttribute('role', 'alert');
+          note.textContent = t('slot_taken_error');
+          $('slots-list').prepend(note);
+        }
         btn.disabled = false; btn.textContent = t('confirm_booking');
         return;
       }
@@ -754,20 +790,22 @@ body {
       // Paid event types: the server holds the slot and returns a Stripe Checkout URL —
       // redirect there to pay. The booking is confirmed by webhook once payment completes.
       if (booked && booked.checkout_url) { window.location.href = booked.checkout_url; return; }
-      if (booked && Array.isArray(booked.hosts) && booked.hosts.length) {
+      if (!booked || !booked.id) throw new Error('incomplete booking');
+      attempt = null;
+      if (Array.isArray(booked.hosts) && booked.hosts.length) {
         booked.hosts.forEach(h => { hostMeta[h.id] = { name: h.name, avatar_url: h.avatar_url || '' }; });
         renderHosts(booked.hosts.map(h => h.id));
       }
 
-      $('confirm-time').textContent = `${fmtDate(pickedDate)} · ${fmtTime(pickedSlot.start)}`;
+      const manage = $('manage-booking');
+      const path = r.headers.get('X-Calnode-Manage') || '';
+      manage.hidden = !/^\/manage\/[a-f0-9]{64}$/.test(path);
+      if (manage.hidden) manage.removeAttribute('href');
+      else manage.href = path;
+      $('confirm-time').textContent = `${fmtDate(pickedDate)} · ${fmtTime(pickedSlot.start)} · ${TZ}`;
       showView('confirm-view');
 
       if (window.__CALNODE_DL && typeof calnodePush === 'function') {
-        var dlAnswers = {};
-        (answers || []).forEach(function (a) {
-          var label = (window.__CALNODE_DL.questions || {})[a.question_id] || a.question_id;
-          dlAnswers[label] = a.value;
-        });
         calnodePush('calnode_booking_confirmed', {
           booking_id: booked && booked.id,
           event_type_slug: SLUG,
@@ -775,13 +813,6 @@ body {
           start_at: pickedSlot.start,
           end_at: pickedSlot.end,
           status: 'confirmed',
-          location: (booked && booked.location_value) || '',
-          host_name: (booked && Array.isArray(booked.hosts)) ? booked.hosts.map(function (h) { return h.name; }).join(', ') : '',
-          attendee_name: form.name.value.trim(),
-          attendee_email: form.email.value.trim(),
-          phone: form.elements.phone?.value.trim() || "",
-          attendee_timezone: TZ,
-          answers: dlAnswers,
           is_paid: false,
           value: PRICE_CENTS / 100,
           currency: (CURRENCY || 'usd').toUpperCase(),
@@ -798,8 +829,10 @@ body {
       btn.disabled = false; btn.textContent = t('confirm_booking');
 
     } catch {
-      errEl.textContent = t('network_error');
+      errEl.textContent = t('booking_pending');
       btn.disabled = false; btn.textContent = t('confirm_booking');
+    } finally {
+      cardEl.inert = false;
     }
   });
 
@@ -814,6 +847,8 @@ body {
   function populateTzSelect() {
     const sel = $('tz-select');
     const zones = Intl.supportedValuesOf ? Intl.supportedValuesOf('timeZone') : [TZ];
+    // UTC and some aliases returned by resolvedOptions are absent from this list.
+    if (!zones.includes(TZ)) zones.unshift(TZ);
     const groups = {};
     zones.forEach(tz => {
       const region = tz.includes('/') ? tz.split('/')[0] : 'Other';
@@ -835,7 +870,9 @@ body {
   }
 
   $('tz-select').addEventListener('change', async e => {
+    dayRequest++;
     TZ = e.target.value;
+    ({ today, maxDate } = BookingLogic.calendarBounds(Date.now(), TZ, MAX_DAYS));
     resizeTzSelect();
     await loadMonthAvailability(navYear, navMonth); // rebuild the day cache for the new tz
     if (pickedDate) {

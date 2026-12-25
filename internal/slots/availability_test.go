@@ -358,3 +358,34 @@ func TestAlignUp_dstDayKeepsWallClockGrid(t *testing.T) {
 		t.Errorf("got %v; want 09:00 unchanged", got.In(ny))
 	}
 }
+
+// A boundary in a skipped hour denotes the cutover. Normalizing backwards
+// could offer time before the host's shift; normalizing forwards could offer
+// time after a shift that ended in the gap.
+func TestResolveDayClampsSpringGapBoundaries(t *testing.T) {
+	for _, tc := range []struct{ zone, date, cutover string }{
+		{"America/New_York", "2026-03-08", "2026-03-08T07:00:00Z"},
+		{"Europe/Berlin", "2026-03-29", "2026-03-29T01:00:00Z"},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			loc := mustLoc(t, tc.zone)
+			date, err := time.Parse(time.DateOnly, tc.date)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := []AvailabilityRule{
+				{DayOfWeek: time.Sunday, StartTime: "01:00", EndTime: "02:30"},
+				{DayOfWeek: time.Sunday, StartTime: "02:30", EndTime: "04:00"},
+			}
+			windows, err := ResolveDayWindows(loc, date, rules, nil)
+			if err != nil || len(windows) != 2 || windows[0].End.Format(time.RFC3339) != tc.cutover || windows[1].Start.Format(time.RFC3339) != tc.cutover {
+				t.Fatalf("expected two shifts meeting at %s, got %v, %v", tc.cutover, windows, err)
+			}
+			override := []AvailabilityOverride{{Date: date, IsAvailable: true, StartTime: "02:10", EndTime: "02:50"}}
+			windows, err = ResolveDayWindows(loc, date, rules, override)
+			if err != nil || len(windows) != 0 {
+				t.Fatalf("unreal time offered: %v, %v", windows, err)
+			}
+		})
+	}
+}

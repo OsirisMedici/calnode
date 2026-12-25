@@ -135,3 +135,67 @@ func TestDeleteMeeting_idempotentOn404(t *testing.T) {
 		t.Errorf("DeleteMeeting should treat 404 as success, got: %v", err)
 	}
 }
+
+func TestZoomUsesBookedHostForMoveAndCancel(t *testing.T) {
+	c := newTestClient(t)
+	for _, host := range []string{"host", "other"} {
+		seedUser(t, c.db, host)
+		connectZoom(t, c.db, host, "token-"+host)
+	}
+	var step int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer token-host" {
+			t.Error("wrong Zoom host")
+		}
+		step++
+		switch r.Method + " " + r.URL.Path {
+		case "POST /users/me/meetings":
+			_, _ = io.WriteString(w, `{"id":123,"join_url":"https://zoom.us/j/123","start_url":"https://zoom.us/s/host-secret"}`)
+		case "PATCH /meetings/123":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["start_time"] != "2027-01-02T03:04:00Z" || payload["duration"] != float64(45) {
+				t.Errorf("bad move: %v", payload)
+			}
+			if _, sent := payload["timezone"]; sent {
+				t.Error("overwrote meeting timezone on reschedule")
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "DELETE /meetings/123":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	c.apiBase = srv.URL
+	join, id, err := c.CreateMeeting(t.Context(), "host", MeetingParams{Topic: "Test", Start: time.Now(), DurationMinutes: 45})
+	if err != nil || join != "https://zoom.us/j/123" || id != "123" {
+		t.Fatalf("incorrect attendee link or id: %v", err)
+	}
+	if err := c.UpdateMeeting(t.Context(), "host", id, time.Date(2027, 1, 2, 3, 4, 0, 0, time.UTC), 45, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteMeeting(t.Context(), "host", id); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Disconnect(t.Context(), "host"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteMeeting(t.Context(), "host", id); err == nil || step != 3 {
+		t.Fatal("disconnected host was treated as successful")
+	}
+}
+
+func TestZoomMissingJoinURLDoesNotReplaceManualLink(t *testing.T) {
+	c := newTestClient(t)
+	seedUser(t, c.db, "host")
+	connectZoom(t, c.db, "host", "host-access")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"id":123,"start_url":"https://zoom.us/s/host-secret"}`)
+	}))
+	defer srv.Close()
+	c.apiBase = srv.URL
+	if link, id, err := c.CreateMeeting(t.Context(), "host", MeetingParams{}); err == nil || link != "" || id != "" {
+		t.Fatal("accepted meeting without a guest URL")
+	}
+}

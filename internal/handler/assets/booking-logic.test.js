@@ -106,3 +106,18 @@ test('fmt leaves a string with no verbs untouched', () => {
   assert.equal(B.fmt('No available times.', ['unused']), 'No available times.');
   assert.equal(B.fmt('Inga lediga tider.'), 'Inga lediga tider.');
 });
+
+test('calendar bounds respect the selected timezone on either side of midnight', () => {
+  const now = Date.parse('2026-06-30T12:15:00Z');
+  const east = B.calendarBounds(now, 'Pacific/Kiritimati', 1);
+  const west = B.calendarBounds(now, 'Pacific/Honolulu', 1);
+  assert.equal(B.ymd(east.today), '2026-07-01');
+  assert.equal(B.ymd(east.maxDate), '2026-07-02');
+  assert.equal(B.ymd(west.today), '2026-06-30');
+  assert.equal(B.ymd(west.maxDate), '2026-07-01');
+});
+
+test('rescheduling excludes the current instant even when its offset differs', () => {
+  const slot = { start: '2026-07-01T10:00:00+05:30' };
+  assert.deepEqual(B.groupSlotsByDay([slot], 'Asia/Kolkata', '2026-07-01T04:30:00Z'), {});
+});

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -226,6 +227,13 @@ func (c *Client) CreateMeeting(ctx context.Context, userID string, p MeetingPara
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", "", fmt.Errorf("zoom: decode meeting: %w", err)
 	}
+	// Do not replace a manual fallback with a malformed provider response.
+	// The host-only start_url is never a substitute for an attendee link.
+	id, idErr := out.ID.Int64()
+	join, parseErr := url.Parse(out.JoinURL)
+	if idErr != nil || id <= 0 || parseErr != nil || join.Scheme != "https" || join.Hostname() == "" || join.User != nil {
+		return "", "", fmt.Errorf("zoom: missing or invalid meeting id or join URL")
+	}
 	return out.JoinURL, out.ID.String(), nil
 }
 
@@ -242,11 +250,16 @@ func (c *Client) UpdateMeeting(ctx context.Context, userID, meetingID string, st
 	if cl == nil {
 		return fmt.Errorf("zoom: user %s is not connected", userID)
 	}
-	body, _ := json.Marshal(map[string]any{
+	changes := map[string]any{
 		"start_time": start.UTC().Format("2006-01-02T15:04:05Z"),
 		"duration":   durationMinutes,
-		"timezone":   timezone,
-	})
+	}
+	// The recovery worker only changes the slot. Keep the existing display
+	// timezone when it has no replacement to send.
+	if timezone != "" {
+		changes["timezone"] = timezone
+	}
+	body, _ := json.Marshal(changes)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPatch, c.apiBase+"/meetings/"+meetingID, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := cl.Do(req)

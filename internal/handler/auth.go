@@ -15,6 +15,7 @@ const ctxKeyUser contextKey = "user"
 
 // AuthUser is the authenticated caller stored in request context.
 type AuthUser struct {
+	ravenOnly  bool
 	ID         string
 	Email      string
 	Name       string
@@ -83,6 +84,7 @@ func (h *Handler) RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 				h.writeError(w, http.StatusUnauthorized, "invalid API key")
 				return
 			}
+			user.ravenOnly = ravenOnly
 			if ravenOnly && !strings.HasPrefix(r.URL.Path, "/v1/raven/") {
 				h.writeError(w, http.StatusForbidden, "integration credential is limited to Raven scheduling")
 				return

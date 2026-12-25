@@ -177,13 +177,10 @@ func inTZ(t time.Time, tz string, l *i18n.Locale) string {
 	return l.FormatDateTime(tt) + " " + tt.Format("MST")
 }
 
-// calDetails is the shared "add to calendar" description for the link builders.
+// Calendar descriptions can be shared or synced to third parties. Keep
+// the private manage link in the attendee's message only.
 func (d BookingData) calDetails() string {
-	s := d.Tf("email_booking_with", d.HostName)
-	if d.ManageURL != "" {
-		s += "\n" + d.T("email_manage_this_booking") + " " + d.ManageURL
-	}
-	return s
+	return d.Tf("email_booking_with", d.HostName)
 }
 
 // GoogleCalURL builds an "Add to Google Calendar" template link for the booking.

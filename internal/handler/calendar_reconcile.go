@@ -19,8 +19,7 @@ const calReconcileInterval = 2 * time.Minute
 // divergence between booking state and the calendar — deleting events left behind
 // by cancelled bookings, and creating events missing from upcoming confirmed
 // bookings (e.g. when the original attempt failed due to a network blip). It
-// stops when ctx is cancelled. Safe to call when calendar is unconfigured — each
-// pass no-ops until a client is set.
+// stops when ctx is cancelled. Zoom and calendar clients are independent.
 func (h *Handler) StartCalendarReconciler(ctx context.Context) {
 	go func() {
 		h.reconcileCalendar()
@@ -49,15 +48,45 @@ func (h *Handler) nudgeCalendarReconcile() {
 }
 
 func (h *Handler) reconcileCalendar() {
-	gc := h.getCal()
-	if gc == nil {
-		return // calendar not configured — nothing to reconcile
+	if gc := h.getCal(); gc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		h.reconcileCancellations(ctx, gc)
+		h.reconcileCreations(ctx, gc)
+		h.reconcileReschedules(ctx, gc)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	h.reconcileCancellations(ctx, gc)
-	h.reconcileCreations(ctx, gc)
-	h.reconcileReschedules(ctx, gc)
+	if zc := h.getZoom(); zc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		h.reconcileZoom(ctx, zc)
+	}
+}
+
+// A booking may move while the provider is processing a create or update.
+// Compare the time sent with the committed slot in the same statement that
+// acknowledges the provider. A late response can then only mark work pending,
+// never erase a newer move. Cancellation has its own recovery pass.
+const calendarTimeDrift = `EXISTS (
+    SELECT 1 FROM bookings b WHERE b.id=booking_hosts.booking_id AND b.status='confirmed'
+    AND (julianday(b.start_at)<>julianday(?) OR julianday(b.end_at)<>julianday(?))
+)`
+
+func (h *Handler) saveHostEvent(ctx context.Context, bookingID, userID, eventID, calID, provider string, start, end time.Time) error {
+	_, err := h.db.ExecContext(ctx, `
+		UPDATE booking_hosts SET external_event_id=?, external_calendar_id=?, external_provider=?,
+			needs_sync=`+calendarTimeDrift+`
+		WHERE booking_id=? AND user_id=?`,
+		eventID, calID, provider, start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano), bookingID, userID)
+	return err
+}
+
+func (h *Handler) acknowledgeCalendarMove(ctx context.Context, bookingID, userID, eventID string, start, end time.Time) {
+	if _, err := h.db.ExecContext(ctx, `
+		UPDATE booking_hosts SET needs_sync=`+calendarTimeDrift+`
+		WHERE booking_id=? AND user_id=? AND external_event_id=?`,
+		start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano), bookingID, userID, eventID); err != nil {
+		h.logger.Error("calendar: acknowledge move", "error", err, "booking_id", bookingID, "host", userID)
+	}
 }
 
 // reconcileReschedules re-applies the calendar time for booking_hosts rows flagged
@@ -119,11 +148,7 @@ func (h *Handler) reconcileReschedules(ctx context.Context, gc *calendar.Service
 			h.logger.Warn("reconcile: not retrying an event no single account holds; it keeps its old time",
 				"error", err, "booking_id", d.bookingID, "host", d.userID)
 		}
-		if _, err := h.db.ExecContext(ctx,
-			`UPDATE booking_hosts SET needs_sync = 0 WHERE booking_id = ? AND user_id = ?`,
-			d.bookingID, d.userID); err != nil {
-			h.logger.Error("reconcile: clear needs_sync", "error", err, "booking_id", d.bookingID)
-		}
+		h.acknowledgeCalendarMove(ctx, d.bookingID, d.userID, d.eventID, start, end)
 	}
 }
 
@@ -167,10 +192,15 @@ func (h *Handler) reconcileCancellations(ctx context.Context, gc *calendar.Servi
 			}
 			h.logger.Warn("reconcile: not retrying the delete of an event no single account holds; it stays on its calendar",
 				"error", err, "booking_id", o.bookingID, "host", o.userID, "event_id", eventForLog)
+		} else if _, err := h.db.ExecContext(ctx,
+			`UPDATE bookings SET external_event_id = NULL WHERE id = ? AND status = 'cancelled' AND external_event_id = ?`,
+			o.bookingID, o.eventID); err != nil {
+			h.logger.Error("reconcile: clear cancelled booking event id", "error", err, "booking_id", o.bookingID)
+			continue
 		}
 		if _, err := h.db.ExecContext(ctx,
-			`UPDATE booking_hosts SET external_event_id = NULL WHERE booking_id = ? AND user_id = ?`,
-			o.bookingID, o.userID); err != nil {
+			`UPDATE booking_hosts SET external_event_id = NULL WHERE booking_id = ? AND user_id = ? AND external_event_id = ?`,
+			o.bookingID, o.userID, o.eventID); err != nil {
 			h.logger.Error("reconcile: clear orphaned event id", "error", err, "booking_id", o.bookingID)
 		}
 	}
@@ -200,7 +230,8 @@ func (h *Handler) reconcileCreations(ctx context.Context, gc *calendar.Service) 
 		JOIN event_types et ON et.id = b.event_type_id
 		LEFT JOIN booking_attendees o ON o.booking_id = b.id AND o.is_organizer = 1
 		WHERE b.status = 'confirmed' AND b.end_at > ? AND b.created_at < ?
-		  AND COALESCE(bh.external_event_id, '') = ''`, now, cutoff)
+		  AND COALESCE(bh.external_event_id, '') = ''
+		ORDER BY bh.booking_id, bh.is_primary DESC`, now, cutoff)
 	if err != nil {
 		h.logger.Error("reconcile: query missing events", "error", err)
 		return
@@ -236,12 +267,26 @@ func (h *Handler) reconcileCreations(ctx context.Context, gc *calendar.Service) 
 		// existing/manual link via Location and never fabricate the wrong kind.
 		autoGenMeet := false
 		if m.isPrimary && m.bookingLoc == "" && onlineMeetingLocation(m.locationType) {
-			if _, provider, perr := gc.Connected(ctx, m.userID); perr == nil {
-				autoGenMeet = providerMintsPlatform(m.locationType, provider)
+			capable, perr := gc.CanAutoGenerate(ctx, m.userID, m.locationType)
+			if perr != nil {
+				h.logger.Error("reconcile: check meeting capability", "error", perr, "booking_id", m.bookingID)
+				continue
+			}
+			autoGenMeet = capable
+		}
+		// Primary creation may have just set the meeting link after the
+		// initial scan. Co-hosts must receive the same conference.
+		if !m.isPrimary && m.bookingLoc == "" && onlineMeetingLocation(m.locationType) {
+			if err := h.db.QueryRowContext(ctx,
+				`SELECT COALESCE(location_value, '') FROM bookings WHERE id = ? AND status='confirmed'`,
+				m.bookingID).Scan(&m.bookingLoc); err != nil {
+				h.logger.Error("reconcile: read primary link", "error", err, "booking_id", m.bookingID)
+				continue
 			}
 		}
 		loc := i18n.Get(m.orgLocale) // nil (→ English) if empty/unrecognized; i18n.Locale.T handles nil safely
 		eventID, link, calID, provider, err := gc.CreateEvent(ctx, m.userID, calendar.CreateEventParams{
+			BookingID:      m.bookingID,
 			Summary:        loc.Tf("calendar_event_summary", m.etName, m.orgName),
 			Description:    loc.Tf("calendar_event_booking_id", m.bookingID),
 			Location:       m.bookingLoc,
@@ -258,11 +303,7 @@ func (h *Handler) reconcileCreations(ctx context.Context, gc *calendar.Service) 
 		if eventID == "" {
 			continue
 		}
-		if _, err := h.db.ExecContext(ctx,
-			`UPDATE booking_hosts SET external_event_id = ?, external_calendar_id = ?,
-			 external_provider = ?
-			 WHERE booking_id = ? AND user_id = ?`,
-			eventID, calID, provider, m.bookingID, m.userID); err != nil {
+		if err := h.saveHostEvent(ctx, m.bookingID, m.userID, eventID, calID, provider, start, end); err != nil {
 			h.logger.Error("reconcile: save healed event id", "error", err, "booking_id", m.bookingID)
 		}
 		if m.isPrimary {
@@ -270,9 +311,9 @@ func (h *Handler) reconcileCreations(ctx context.Context, gc *calendar.Service) 
 				`UPDATE bookings SET external_event_id = ? WHERE id = ?`, eventID, m.bookingID); err != nil {
 				h.logger.Error("reconcile: save healed booking event id", "error", err, "booking_id", m.bookingID)
 			}
-			if link != "" {
+			if autoGenMeet && providerMintsPlatform(m.locationType, provider) && validMeetingLink(m.locationType, link) {
 				if _, err := h.db.ExecContext(ctx,
-					`UPDATE bookings SET location_value = ? WHERE id = ?`, link, m.bookingID); err != nil {
+					`UPDATE bookings SET location_value = ? WHERE id = ? AND COALESCE(location_value,'')='' AND status='confirmed'`, link, m.bookingID); err != nil {
 					h.logger.Error("reconcile: save healed meet link", "error", err, "booking_id", m.bookingID)
 				}
 			}

@@ -15,6 +15,12 @@ import (
 var ErrCapacityCommand = errors.New("capacity command changed or replacement is unavailable")
 
 func ravenHostBusy(ctx context.Context, tx *sql.Tx, host, start, end, scope, session string) (bool, error) {
+	// A user may be archived after the public host pool was read or while
+	// an external calendar check was in flight. Recheck inside every writer.
+	var archived bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND archived_at IS NOT NULL)`, host).Scan(&archived); err != nil || archived {
+		return archived, err
+	}
 	var count int
 	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM raven_capacity_items i JOIN raven_capacity_keys k ON k.item_id=i.id WHERE k.capacity_key LIKE 'person:%' AND (k.capacity_key='person:'||? OR EXISTS(SELECT 1 FROM connection_calendars checked JOIN connection_calendars destination ON destination.provider=checked.provider AND destination.account_email=checked.account_email AND destination.calendar_id=checked.calendar_id WHERE checked.user_id=? AND checked.check_conflicts=1 AND destination.user_id=substr(k.capacity_key,8) AND destination.is_destination=1)) AND julianday(i.start_at)<julianday(?) AND julianday(i.end_at)>julianday(?) AND NOT(i.scope=? AND i.session_key=? AND i.start_at=? AND i.end_at=?)`, host, host, end, start, scope, session, start, end).Scan(&count)
 	return count > 0, err

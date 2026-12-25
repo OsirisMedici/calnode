@@ -118,3 +118,25 @@ func TestProviderForEvent_prefersStampedProvider(t *testing.T) {
 		}
 	}
 }
+
+type disconnectedProvider struct{ *recordProvider }
+
+func (*disconnectedProvider) HasDestination(context.Context, string) (bool, error) { return false, nil }
+func (*disconnectedProvider) Connected(context.Context, string) (bool, error)      { return false, nil }
+
+func TestProviderDisconnectedKeepsMoveAndCancelPending(t *testing.T) {
+	for _, name := range []string{"google", "microsoft", "caldav"} {
+		var calls []string
+		svc := NewService(nil)
+		svc.Register(&disconnectedProvider{&recordProvider{name: name, log: &calls}})
+		if err := svc.UpdateEvent(t.Context(), "host", "cal", "existing-id", name, time.Now(), time.Now().Add(time.Hour)); err == nil {
+			t.Errorf("%s acknowledged missing move", name)
+		}
+		if err := svc.CancelEvent(t.Context(), "host", "cal", "existing-id", name); err == nil {
+			t.Errorf("%s acknowledged missing cancel", name)
+		}
+		if len(calls) != 0 {
+			t.Errorf("%s disconnected writer was called", name)
+		}
+	}
+}

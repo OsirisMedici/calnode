@@ -38,6 +38,7 @@ type graphLocation struct {
 }
 
 type graphEventReq struct {
+	TransactionID         string          `json:"transactionId,omitempty"`
 	Subject               string          `json:"subject"`
 	Body                  *graphItemBody  `json:"body,omitempty"`
 	Start                 graphDateTime   `json:"start"`
@@ -70,9 +71,10 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	}
 
 	reqBody := graphEventReq{
-		Subject: p.Summary,
-		Start:   graphDateTime{DateTime: p.Start.UTC().Format(graphTZ), TimeZone: "UTC"},
-		End:     graphDateTime{DateTime: p.End.UTC().Format(graphTZ), TimeZone: "UTC"},
+		TransactionID: p.EventKey(userID),
+		Subject:       p.Summary,
+		Start:         graphDateTime{DateTime: p.Start.UTC().Format(graphTZ), TimeZone: "UTC"},
+		End:           graphDateTime{DateTime: p.End.UTC().Format(graphTZ), TimeZone: "UTC"},
 	}
 	if p.Description != "" {
 		reqBody.Body = &graphItemBody{ContentType: "text", Content: p.Description}
@@ -125,6 +127,9 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	var evResp graphEventResp
 	if err := json.NewDecoder(resp.Body).Decode(&evResp); err != nil {
 		return "", "", "", fmt.Errorf("microsoft: create event decode: %w", err)
+	}
+	if evResp.ID == "" {
+		return "", "", "", fmt.Errorf("microsoft: create event returned no id")
 	}
 	join := ""
 	if evResp.OnlineMeeting != nil {
