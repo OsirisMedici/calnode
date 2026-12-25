@@ -39,7 +39,7 @@ func (h *Handler) SetUserRole(w http.ResponseWriter, r *http.Request) {
 
 	var targetIsOwner int
 	err := h.db.QueryRowContext(r.Context(),
-		`SELECT is_owner FROM users WHERE id = ?`, targetID).Scan(&targetIsOwner)
+		`SELECT is_owner FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, targetID).Scan(&targetIsOwner)
 	if err == sql.ErrNoRows {
 		h.writeError(w, http.StatusNotFound, "user not found")
 		return
@@ -58,10 +58,16 @@ func (h *Handler) SetUserRole(w http.ResponseWriter, r *http.Request) {
 	if req.Role == "admin" {
 		isAdmin = 1
 	}
-	if _, err := h.db.ExecContext(r.Context(),
-		`UPDATE users SET is_admin = ? WHERE id = ?`, isAdmin, targetID); err != nil {
+	result, err := h.db.ExecContext(r.Context(),
+		`UPDATE users SET is_admin = ? WHERE id = ? AND is_owner = 0 AND id NOT IN `+ravenServiceUserIDs+`
+   AND EXISTS(SELECT 1 FROM users WHERE id=? AND is_owner=1 AND archived_at IS NULL)`, isAdmin, targetID, actor.ID)
+	if err != nil {
 		h.logger.ErrorContext(r.Context(), "set role: update", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		h.writeError(w, http.StatusConflict, "membership changed; reload before changing roles")
 		return
 	}
 	h.writeJSON(w, http.StatusOK, map[string]any{"id": targetID, "role": req.Role})
@@ -92,9 +98,9 @@ func (h *Handler) TransferOwnership(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	var exists int
+	var archived bool
 	if err := tx.QueryRowContext(r.Context(),
-		`SELECT 1 FROM users WHERE id = ?`, targetID).Scan(&exists); err == sql.ErrNoRows {
+		`SELECT archived_at IS NOT NULL FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, targetID).Scan(&archived); err == sql.ErrNoRows {
 		h.writeError(w, http.StatusNotFound, "user not found")
 		return
 	} else if err != nil {
@@ -103,11 +109,21 @@ func (h *Handler) TransferOwnership(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if archived {
+		h.writeError(w, http.StatusBadRequest, "restore the member before transferring ownership")
+		return
+	}
+
 	// Demote the current owner to admin, promote the target to owner+admin.
-	if _, err := tx.ExecContext(r.Context(),
-		`UPDATE users SET is_owner = 0 WHERE id = ?`, actor.ID); err != nil {
+	result, err := tx.ExecContext(r.Context(),
+		`UPDATE users SET is_owner = 0 WHERE id = ? AND is_owner=1 AND archived_at IS NULL`, actor.ID)
+	if err != nil {
 		h.logger.ErrorContext(r.Context(), "transfer ownership: demote", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		h.writeError(w, http.StatusForbidden, "only the current workspace owner can transfer ownership")
 		return
 	}
 	if _, err := tx.ExecContext(r.Context(),

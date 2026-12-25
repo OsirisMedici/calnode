@@ -89,7 +89,7 @@ func (h *Handler) syncZoomMeeting(ctx context.Context, zc zoomMeetingSyncer, boo
 	defer cancel()
 	err = h.applyZoomChange(callCtx, zc, bookingID, host)
 	if err != nil {
-		h.logger.Error("zoom: pending meeting change", "booking_id", bookingID, "error", err)
+		h.logger.Error("zoom: pending meeting change", "booking_id", bookingID)
 		version = 0 // release the lease without acknowledging this version
 	}
 	ackCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

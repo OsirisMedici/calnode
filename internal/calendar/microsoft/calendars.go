@@ -66,6 +66,10 @@ func (c *Client) ListCalendars(ctx context.Context, userID, accountEmail string)
 			return nil, fmt.Errorf("microsoft: list calendars call: %w", err)
 		}
 		var lr msCalListResp
+		if resp.StatusCode == http.StatusUnauthorized {
+			resp.Body.Close() // #nosec G104 -- response has no usable calendar data
+			return nil, calendar.ErrReauthRequired
+		}
 		if resp.StatusCode != http.StatusOK {
 			msg := graphErrBody(resp)
 			resp.Body.Close() // #nosec G104 -- already returning a more specific error; nothing actionable on close error

@@ -259,85 +259,62 @@ func TestGenerate_newYorkWinterVsSummer(t *testing.T) {
 
 // ─── buffers ─────────────────────────────────────────────────────────────────
 
-func TestGenerate_bufferBefore(t *testing.T) {
-	// Window: 09:00-17:00 UTC. Busy: 10:00-10:30.
-	// buffer_before=15min → busy expands to 09:45-10:30.
-	// The 09:30 slot (09:30+30=10:00) runs into expanded busy at 09:45.
-	// Specifically: slot [09:30, 10:00] overlaps expanded busy [09:45, 10:30].
-	// So 09:30 slot is removed. Slots before 09:30 and after 10:30 remain.
-	loc := time.UTC
+func TestGenerateIncomingBuffers(t *testing.T) {
 	date := utcDate(2026, 6, 15)
 	busy := busyUTC(10, 0, 10, 30, date)
-
-	req := slots.Request{
-		Event: slots.EventConfig{
-			DurationMinutes:     30,
-			SlotIntervalMinutes: 30,
-			BufferBeforeMinutes: 15,
-			RoutingMode:         "fixed",
-			MaxFutureDays:       30,
-		},
-		Hosts:    []slots.HostAvailability{singleHost("h1", loc, monRules("09:00", "12:00"), busy)},
-		DateFrom: date,
-		DateTo:   date,
-		BookerTZ: loc,
-		Now:      utcTime(2026, 6, 14, 0, 0, 0),
-	}
-	got, err := slots.Generate(req)
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
-	starts := startTimes(got)
-	for _, s := range starts {
-		// 09:30 slot should NOT appear because its end (10:00) falls within
-		// the 15-min buffer zone before the 10:00 busy start.
-		if s.Equal(utcTime(2026, 6, 15, 9, 30, 0)) {
-			t.Error("09:30 slot should be blocked by buffer_before=15min")
-		}
-	}
-	// 09:00 slot should still be available.
-	found0900 := false
-	for _, s := range starts {
-		if s.Equal(utcTime(2026, 6, 15, 9, 0, 0)) {
-			found0900 = true
-		}
-	}
-	if !found0900 {
-		t.Error("09:00 slot should be available (clear of buffer)")
+	for _, tc := range []struct {
+		name          string
+		before, after int
+		want          string
+	}{
+		{"preparation", 15, 0, "09:00 09:30 11:00 11:30"},
+		{"wrap-up", 0, 15, "09:00 10:30 11:00 11:30"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := slots.Generate(slots.Request{
+				Event:    slots.EventConfig{DurationMinutes: 30, SlotIntervalMinutes: 30, BufferBeforeMinutes: tc.before, BufferAfterMinutes: tc.after, RoutingMode: "fixed"},
+				Hosts:    []slots.HostAvailability{singleHost("h1", time.UTC, monRules("09:00", "12:00"), busy)},
+				DateFrom: date, DateTo: date, BookerTZ: time.UTC, Now: date,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if starts := strings.Join(hhmm(startTimes(got)), " "); starts != tc.want {
+				t.Errorf("starts = %s, want %s", starts, tc.want)
+			}
+		})
 	}
 }
 
-func TestGenerate_bufferAfter(t *testing.T) {
-	// Busy: 10:00-10:30. buffer_after=15min → expanded busy: 10:00-10:45.
-	// Slot at 10:30 would start at 10:30, but busy extends to 10:45, so
-	// the free interval only starts at 10:45 → next aligned slot is 11:00.
-	loc := time.UTC
-	date := utcDate(2026, 6, 15)
-	busy := busyUTC(10, 0, 10, 30, date)
-
-	req := slots.Request{
-		Event: slots.EventConfig{
-			DurationMinutes:     30,
-			SlotIntervalMinutes: 30,
-			BufferAfterMinutes:  15,
-			RoutingMode:         "fixed",
-			MaxFutureDays:       30,
-		},
-		Hosts:    []slots.HostAvailability{singleHost("h1", loc, monRules("09:00", "12:00"), busy)},
-		DateFrom: date,
-		DateTo:   date,
-		BookerTZ: loc,
-		Now:      utcTime(2026, 6, 14, 0, 0, 0),
-	}
-	got, err := slots.Generate(req)
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
-	starts := startTimes(got)
-	for _, s := range starts {
-		if s.Equal(utcTime(2026, 6, 15, 10, 30, 0)) {
-			t.Error("10:30 slot should be blocked by buffer_after=15min")
-		}
+func TestGenerateGridAcrossDST(t *testing.T) {
+	loc := mustLoc(t, "America/New_York")
+	for _, tc := range []struct {
+		date time.Time
+		want string
+	}{
+		{utcDate(2027, 3, 14), "00:00-05:00 00:45-05:00 01:30-05:00 03:00-04:00 03:45-04:00"},
+		{utcDate(2026, 11, 1), "00:00-04:00 00:45-04:00 01:30-04:00 01:30-05:00 02:15-05:00 03:00-05:00 03:45-05:00"},
+	} {
+		t.Run(tc.date.Format(time.DateOnly), func(t *testing.T) {
+			got, err := slots.Generate(slots.Request{
+				Event:    slots.EventConfig{DurationMinutes: 15, SlotIntervalMinutes: 45, RoutingMode: "fixed"},
+				Hosts:    []slots.HostAvailability{singleHost("h1", loc, []slots.AvailabilityRule{{DayOfWeek: time.Sunday, StartTime: "00:00", EndTime: "04:00"}})},
+				DateFrom: tc.date, DateTo: tc.date, BookerTZ: time.UTC, Now: tc.date,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var local []string
+			for _, slot := range got {
+				if !slots.OnGrid(slot.Start, 45*time.Minute, loc) {
+					t.Errorf("off-grid start %s", slot.Start)
+				}
+				local = append(local, slot.Start.In(loc).Format("15:04-07:00"))
+			}
+			if starts := strings.Join(local, " "); starts != tc.want {
+				t.Errorf("starts = %s, want %s", starts, tc.want)
+			}
+		})
 	}
 }
 

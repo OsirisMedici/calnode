@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Inkludera den här bokningen i anonym statistik.",
+  "guest_emails": "Extra gäster (högst %d)",
+  "guest_hint": "Separera e-postadresser med kommatecken. Varje gäst får en egen inbjudan.",
+  "invalid_guest_list": "Kontrollera gränsen och ange olika e-postadresser. Utelämna din egen adress.",
+  "guest_name": "Gäst",
   "book_by_chat": "Boka via chatt",
   "close": "Stäng",
   "assistant_greeting": "Hej! Berätta ungefär när du vill träffas, till exempel ”tisdag eftermiddag” eller ”nästa vecka”, så hittar jag en tid. Du kan också använda kalendern.",
@@ -150,6 +155,7 @@
   "err_booking_limit": "Du har redan nått det högsta antalet kommande bokningar för det här evenemanget. Avboka en befintlig bokning eller vänta tills den har passerat innan du gör en ny.",
   "err_email_throttled": "För många bokningar från den här e-postadressen på kort tid. Försök igen senare.",
   "err_required_field": "obligatoriskt fält %q saknas",
+  "err_questions_changed": "Bokningsfrågorna har ändrats. Ladda om sidan och kontrollera dina svar.",
   "err_required_checkbox": "%q måste vara ikryssat",
   "err_invalid_option": "ogiltigt alternativ för %[1]q: %[2]q är inte ett tillåtet val",
   "assistant_unavailable": "Bokningsassistenten är inte tillgänglig just nu. Välj en tid i kalendern nedan.",

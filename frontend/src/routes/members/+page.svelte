@@ -192,10 +192,10 @@
 	// --- Resolve-meetings dialog actions ---
 	async function reassignOne(bookingId: string) {
 		const hostId = resolveChoice[bookingId];
-		if (!hostId) return;
+		if (!hostId || !resolveMember) return;
 		resolveBusy = true; resolveError = '';
 		try {
-			await api.post(`/v1/bookings/${bookingId}/reassign`, { host_id: hostId });
+			await api.post(`/v1/bookings/${bookingId}/reassign`, { host_id: hostId, from_host_id: resolveMember.id });
 			resolveBookings = resolveBookings.filter((b) => b.id !== bookingId);
 			await finishResolveIfDone();
 		} catch (e: any) { resolveError = e.message; }
@@ -319,7 +319,9 @@
 			{#each resolveBookings as b (b.id)}
 				<div class="rounded-lg border p-3">
 					<div class="mb-2">
-						<p class="text-sm font-medium">{b.event_type_name}</p>
+						<p class="text-sm font-medium">{b.event_type_name}
+							{#if !b.is_primary}<Badge variant="secondary">{$t('members.resolve.cohost')}</Badge>{/if}
+						</p>
 						<p class="text-xs text-muted-foreground">
 							{fmtDateTime(b.start_at)} · {b.attendee_name || b.attendee_email || $t('common.attendeeFallback')}
 						</p>
@@ -343,9 +345,11 @@
 						<Button size="sm" variant="outline" class="h-8" disabled={resolveBusy || !resolveChoice[b.id]} onclick={() => reassignOne(b.id)}>
 							{$t('members.resolve.reassign')}
 						</Button>
+						{#if b.is_primary}
 						<Button size="sm" variant="ghost" class="h-8 text-destructive hover:text-destructive" disabled={resolveBusy} onclick={() => cancelOne(b.id)}>
 							{$t('members.resolve.cancelMeeting')}
 						</Button>
+						{/if}
 					</div>
 				</div>
 			{/each}
@@ -355,7 +359,7 @@
 		</div>
 
 		<Dialog.Footer class="mt-2 gap-2 sm:justify-between">
-			<Button variant="ghost" class="text-destructive hover:text-destructive" disabled={resolveBusy} onclick={cancelAllRemaining}>
+			<Button variant="ghost" class="text-destructive hover:text-destructive" disabled={resolveBusy || resolveBookings.some((b) => !b.is_primary)} onclick={cancelAllRemaining}>
 				{$t('members.resolve.cancelAll')}
 			</Button>
 			<Button variant="outline" disabled={resolveBusy} onclick={() => { resolveOpen = false; resolveMember = null; }}>
@@ -484,11 +488,11 @@
 									</div>
 								</td>
 								<td class="px-4 py-3">
-									{#if m.handle}
-										<a href="/u/{m.handle}" target="_blank" rel="noopener noreferrer" class="text-xs text-primary hover:underline font-mono">/u/{m.handle}</a>
+									{#each m.directory_urls ?? [] as link (link)}
+										<a href={link} target="_blank" rel="noopener noreferrer" class="block break-all text-xs text-primary hover:underline font-mono">{(m.directory_urls?.length ?? 0) > 1 ? link : '/u/' + m.handle}</a>
 									{:else}
 										<span class="text-xs text-muted-foreground/50" title={$t('members.noPublicPageTitle')}>{$t('common.emDash')}</span>
-									{/if}
+									{/each}
 								</td>
 								<td class="px-4 py-3">
 									<div class="flex gap-1.5 flex-wrap">

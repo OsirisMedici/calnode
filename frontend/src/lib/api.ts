@@ -1,6 +1,7 @@
 export type User = {
 	booking_accent: string;
 	handle?: string;
+	directory_urls?: string[];
 	id: string;
 	email: string;
 	name: string;
@@ -22,6 +23,11 @@ export type User = {
 };
 
 export type EventType = {
+	/** Empty when a configured guest site no longer matches the event. */
+	booking_url: string;
+	team_id?: string | null;
+	/** Eligible team pages, supplied only on an editor's single-event GET. */
+	team_options?: Pick<Team, 'id' | 'name' | 'slug'>[];
 	/** Lower first on public person/team pages; ties sort by name, then slug. */
 	display_order: number;
 	allow_phone_call: boolean;
@@ -54,6 +60,7 @@ export type EventType = {
 	min_notice_minutes: number;
 	max_future_days: number;
 	max_active_bookings: number;
+	max_guests?: number;
 	price_cents: number; // 0 = free
 	currency: string;    // ISO 4217, lowercase (e.g. "usd")
 	created_at: string;
@@ -109,7 +116,7 @@ export type Booking = {
 	start_at: string;
 	end_at: string;
 	status: 'confirmed' | 'cancelled';
-	attendees: { name: string; email: string }[];
+	attendees: { name: string; email: string; rsvp_status?: 'accepted' | 'tentative' | 'declined' | 'needs-action' }[];
 	created_at: string;
 	host_name?: string; // populated only in the admin "All bookings" view
 	location_value?: string;
@@ -258,6 +265,7 @@ export type TeamMember = {
 	email: string;
 	name: string;
 	handle?: string;
+	directory_urls?: string[];
 	timezone: string;
 	is_admin: boolean;
 	is_owner: boolean;
@@ -274,6 +282,7 @@ export type TeamMember = {
 };
 
 export type Team = {
+	directory_urls?: string[];
 	id: string;
 	name: string;
 	slug: string;
@@ -292,6 +301,7 @@ export type TeamMemberRef = {
 };
 
 export type UpcomingBooking = {
+	is_primary: boolean;
 	id: string;
 	start_at: string;
 	end_at: string;

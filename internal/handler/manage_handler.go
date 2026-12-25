@@ -8,7 +8,6 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -21,19 +20,22 @@ import (
 //go:embed templates/manage.html
 var manageTmplSrc string
 
-// Shared chrome partials (consent/tracking/footer) are parsed first so manage.html can
-// reference them via {{template "trackingHead" .}} etc. — same source as the booking page.
+// The private receipt shares calendar and footer components. Never load
+// analytics or operator scripts on a URL containing a management token.
 var manageTmpl = template.Must(template.Must(template.New("manage").Funcs(template.FuncMap{
 	"supportedLocales": i18n.SupportedLocales,
 }).Parse(sharedPartialsSrc)).Parse(manageTmplSrc))
+
+// The shared legal footer checks these identifiers before offering cookie
+// settings. A receipt can never opt into tracking, even on an expired URL.
+func (managePageData) GTMContainerID() string   { return "" }
+func (managePageData) GA4MeasurementID() string { return "" }
 
 type managePageData struct {
 	AccentColor      string
 	AccentForeground string
 	Token            string
-	BookingID        string
 	EventTypeName    string
-	EventTypeSlug    string
 	HostName         string
 	HostInitial      string
 	AvatarURL        string
@@ -55,12 +57,6 @@ type managePageData struct {
 	OrganizerTZ     string
 	Status          string // "confirmed" or "cancelled"
 	TokenInvalid    bool   // token not found or expired
-	// Tracking
-	HeadHTML         template.HTML
-	DataLayerEnabled bool
-	DataLayerFields  template.JS
-	GTMContainerID   string // native GTM container; consent-gated (shared trackingHead/consentBanner)
-	GA4MeasurementID string // native GA4 id; consent-gated
 	// Branding
 	BusinessName  string
 	LogoURL       string
@@ -117,7 +113,7 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 
 	b, err := h.bookingSvc.ValidateManageToken(r.Context(), token)
-	if errors.Is(err, booking.ErrTokenNotFound) {
+	if errors.Is(err, booking.ErrTokenNotFound) || (err == nil && !h.siteReceipt(r.Context(), b.EventTypeID)) {
 		h.renderManage(w, r, managePageData{TokenInvalid: true}, h.resolveLocale(r))
 		return
 	}
@@ -127,15 +123,15 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var etName, etSlug, locType, locValue string
+	var etName, locType, locValue string
 	var durMins, maxDays, minNotice int
 	var hostName, accentColor string
 	if err := h.db.QueryRowContext(r.Context(), `
-		SELECT et.name, et.slug, et.duration_minutes, et.max_future_days, et.min_notice_minutes,
+		SELECT et.name, et.duration_minutes, et.max_future_days, et.min_notice_minutes,
 		       et.location_type, COALESCE(et.location_value,''), u.name, u.booking_accent
 		FROM event_types et JOIN users u ON u.id = et.user_id
 		WHERE et.id = ?`, b.EventTypeID).
-		Scan(&etName, &etSlug, &durMins, &maxDays, &minNotice, &locType, &locValue, &hostName, &accentColor); err != nil {
+		Scan(&etName, &durMins, &maxDays, &minNotice, &locType, &locValue, &hostName, &accentColor); err != nil {
 		h.logger.ErrorContext(r.Context(), "manage page: load event type", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
@@ -157,7 +153,7 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 	if hosts := h.displayHostsForBooking(r.Context(), b.ID); len(hosts) > 0 {
 		hostName = hostsLabel(hosts, loc)
 		hostInitial = hosts[0].Initial
-		avatarURL = hosts[0].AvatarURL
+		avatarURL = approvedAvatar(guestSite(r.Context()), hosts[0].AvatarURL)
 		if len(hosts) == 1 {
 			soleHost = hosts[0].Name
 		}
@@ -178,9 +174,7 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 		AccentColor:      accentColor,
 		AccentForeground: accentForeground(accentColor),
 		Token:            token,
-		BookingID:        b.ID,
 		EventTypeName:    etName,
-		EventTypeSlug:    etSlug,
 		HostName:         hostName,
 		HostInitial:      hostInitial,
 		AvatarURL:        avatarURL,
@@ -198,19 +192,8 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 	// The event template can change after the booking or while a link is pending.
 	if b.Status == "confirmed" && (b.PaymentStatus == "none" || b.PaymentStatus == "paid") {
 		link := strings.TrimSpace(b.LocationValue)
-		if u, err := url.Parse(link); err == nil && u.User == nil && len(u.Path) > 1 {
-			switch locType {
-			case "google_meet", "teams":
-				if validMeetingLink(locType, link) {
-					data.JoinURL = link
-				}
-			case "zoom":
-				// A Zoom start URL grants host privileges. Only accept join paths.
-				if validVideoURL(locType, link) && !u.Query().Has("zak") &&
-					(strings.HasPrefix(u.Path, "/j/") || strings.HasPrefix(u.Path, "/my/") || strings.HasPrefix(u.Path, "/w/")) {
-					data.JoinURL = link
-				}
-			}
+		if safeGuestConference(locType, link) {
+			data.JoinURL = link
 		}
 	}
 	h.renderManage(w, r, data, loc)
@@ -224,9 +207,11 @@ func (h *Handler) renderManage(w http.ResponseWriter, r *http.Request, data mana
 	track := trackingSettings{}
 	if data.TokenInvalid {
 		// Keep the configured public error-page CSP but never inject its tags.
-		track = h.loadTrackingSettings(r.Context())
+		track = h.siteTracking(r.Context())
 	}
 	brand := h.loadBranding(r.Context())
+	data.AccentColor = siteAccent(r.Context(), data.AccentColor)
+	data.AccentForeground = accentForeground(data.AccentColor)
 	data.BusinessName = brand.BusinessName
 	data.LogoURL = brand.LogoURL
 	data.LogoHeight = pageLogoHeight(brand.LogoHeight)
@@ -275,7 +260,7 @@ func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	b, err := h.bookingSvc.ValidateManageToken(r.Context(), token)
-	if errors.Is(err, booking.ErrTokenNotFound) {
+	if errors.Is(err, booking.ErrTokenNotFound) || (err == nil && !h.siteReceipt(r.Context(), b.EventTypeID)) {
 		h.writeError(w, http.StatusNotFound, "manage link not found or expired")
 		return
 	}
@@ -285,20 +270,10 @@ func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var durMins int
-	if err := h.db.QueryRowContext(r.Context(),
-		`SELECT duration_minutes FROM event_types WHERE id = ?`, b.EventTypeID).
-		Scan(&durMins); err != nil {
-		h.logger.ErrorContext(r.Context(), "reschedule: load duration", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-
 	previousStart := b.StartAt
 	previousEnd := b.EndAt
-	newEnd := newStart.Add(time.Duration(durMins) * time.Minute)
-
-	if err := h.validateRescheduleTime(r.Context(), b.ID, b.EventTypeID, b.HostID, newStart, newEnd); err != nil {
+	newEnd, err := h.guestMoveEnd(r.Context(), b, newStart)
+	if err != nil {
 		if errors.Is(err, errCalendarUnavailable) {
 			h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())
 			return
@@ -386,10 +361,10 @@ func (h *Handler) rescheduleWithReceipt(bCopy booking.Booking, capturedEtID stri
 	h.rescheduleZoomMeeting(ctx, &bCopy)
 
 	if token != "" {
-		d.ManageURL = h.publicURL() + "/manage/" + token
+		d.ManageURL = d.BaseURL + "/manage/" + token
 	}
 	h.applyInviteDelivery(ctx, &d, bCopy.InviteDelivery, bCopy.HostID)
-	d.ICSSequence = int(bCopy.UpdatedAt.Unix())
+	d.ICSSequence = h.inviteSequence(ctx, &bCopy)
 
 	prefs := h.hostPrefsOrDefault(ctx, bCopy.ID, bCopy.HostID)
 	var msgNote, subjNote sql.NullString
@@ -404,6 +379,8 @@ func (h *Handler) rescheduleWithReceipt(bCopy booking.Booking, capturedEtID stri
 	if prefs.NotifyReschedule {
 		if err := mailer.SendRescheduleToAttendee(ctx, h.mailer, d); err != nil {
 			h.logger.Error("reschedule email (attendee)", "error", err, "booking_id", bCopy.ID)
+		} else {
+			h.awaitConference(ctx, &bCopy, d)
 		}
 	}
 	if prefs.NotifyHostReschedule {
@@ -445,6 +422,13 @@ func (h *Handler) CancelByToken(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req) // reason is optional; ignore decode errors
 
+	if len(h.sites.ByHost) > 0 {
+		b, err := h.bookingSvc.ValidateManageToken(r.Context(), token)
+		if err != nil || !h.siteReceipt(r.Context(), b.EventTypeID) {
+			h.writeError(w, 404, "manage link not found or expired")
+			return
+		}
+	}
 	b, err := h.bookingSvc.CancelByToken(r.Context(), token, req.Reason)
 	if errors.Is(err, booking.ErrTokenNotFound) {
 		h.writeError(w, http.StatusNotFound, "manage link not found or expired")

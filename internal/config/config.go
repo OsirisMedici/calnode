@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/calnode/calnode/internal/branding"
 	"log/slog"
 	"net/url"
 	"os"
@@ -11,6 +12,8 @@ import (
 )
 
 type Config struct {
+	GuestSites     branding.Sites
+	GuestSitesJSON string
 	Port           string
 	DatabaseURL    string
 	EncryptionKey  string // platform secret (KEK input); vault derives the real AES key
@@ -106,9 +109,10 @@ type Config struct {
 
 func Load() *Config {
 	cfg := &Config{
-		Port:        getEnv("PORT", "3000"),
-		DatabaseURL: getEnv("DATABASE_URL", "sqlite://./data/calnode.db"),
-		BaseURL:     getEnv("BASE_URL", "http://localhost:3000"),
+		GuestSitesJSON: os.Getenv("CALNODE_GUEST_SITES"),
+		Port:           getEnv("PORT", "3000"),
+		DatabaseURL:    getEnv("DATABASE_URL", "sqlite://./data/calnode.db"),
+		BaseURL:        getEnv("BASE_URL", "http://localhost:3000"),
 
 		SMTPConnectHost: getEnv("EMAIL_SMTP_CONNECT_HOST", ""),
 		SMTPConnectPort: getEnv("EMAIL_SMTP_CONNECT_PORT", ""),
@@ -160,6 +164,11 @@ func Load() *Config {
 // UI would end up MORE embeddable than with the setting unset, and nothing in the
 // response would say so.
 func (c *Config) Validate() error {
+	sites, err := branding.ParseSites(c.GuestSitesJSON, c.BaseURL, c.PublicBaseURL)
+	if err != nil {
+		return fmt.Errorf("CALNODE_GUEST_SITES: %w", err)
+	}
+	c.GuestSites = sites
 	for _, origin := range c.FrameAncestors {
 		if err := validFrameAncestor(origin); err != nil {
 			return fmt.Errorf("FRAME_ANCESTORS: %w", err)

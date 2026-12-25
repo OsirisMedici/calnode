@@ -193,7 +193,7 @@
 	<div class="space-y-3">
 		{#each teams as team (team.id)}
 			<div class="rounded-lg border bg-card">
-				<div class="flex items-center justify-between gap-3 p-4">
+				<div class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
 					<div class="min-w-0">
 						{#if renamingId === team.id}
 							<div class="flex items-center gap-2">
@@ -202,13 +202,15 @@
 								<Button size="sm" variant="ghost" class="h-8" onclick={cancelRename}>{$t('common.cancel')}</Button>
 							</div>
 						{:else}
-							<div class="flex items-center gap-2">
+							<div class="flex flex-wrap items-center gap-2">
 								<p class="font-medium">{team.name}</p>
-								<Badge variant="outline" class="font-mono text-xs">
-									<a href={`/team/${team.slug}`} target="_blank" rel="noopener noreferrer" class="hover:underline">
-										{team.slug}
-									</a>
-								</Badge>
+								{#each team.directory_urls ?? [] as link (link)}
+									<Badge variant="outline" class="h-auto max-w-full whitespace-normal font-mono text-xs">
+										<a href={link} target="_blank" rel="noopener noreferrer" class="break-all hover:underline">
+											{(team.directory_urls?.length ?? 0) > 1 ? link : '/team/' + team.slug}
+										</a>
+									</Badge>
+								{/each}
 							</div>
 							<p class="mt-0.5 text-xs text-muted-foreground">{$t('teams.memberCount', { count: team.member_count })}</p>
 						{/if}

@@ -75,6 +75,16 @@ func scheduleReminders(ctx context.Context, tx *sql.Tx, etID, bookingID string, 
 		if err != nil {
 			return fmt.Errorf("replace reminder jobs: marshal payload: %w", err)
 		}
+		// One independent retry per additional recipient. Superseded jobs
+		// cannot send after a move because delivery checks the revision.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO jobs(id,type,payload,run_at)
+			SELECT lower(hex(randomblob(16))),'guest.invite',
+			    json_object('attendee_id',g.attendee_id,'revision',g.revision,'hours_before',?),?
+			FROM booking_attendees a JOIN guest_invites g ON g.attendee_id=a.id
+			WHERE a.booking_id=? AND a.is_organizer=0`, hb, runAt.Format(time.RFC3339), bookingID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO jobs (id, type, payload, run_at, status, attempts, max_attempts)
 			VALUES (?, 'reminder.send', ?, ?, 'pending', 0, 3)`,

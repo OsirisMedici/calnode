@@ -20,6 +20,7 @@ import (
 // Settings is the instance-wide brand identity used in emails and on the public
 // booking/manage/directory pages.
 type Settings struct {
+	SiteWordmark  bool
 	BusinessName  string
 	LogoURL       string // served path (relative), e.g. "/branding/logo?v=123"; empty = no logo
 	LogoHeight    int    // email logo height in px (pages scale up); see handler.pageLogoHeight
@@ -67,6 +68,7 @@ func Load(ctx context.Context, db *sql.DB) Settings {
 // baseURL is supplied by the caller (handler or worker) rather than read here,
 // because the two resolve it from different config sources.
 func (s Settings) ApplyTo(d *mailer.BookingData, baseURL string) {
+	d.SiteWordmark = s.SiteWordmark
 	d.BrandName = s.BusinessName
 	d.LogoHeight = s.LogoHeight
 	d.LogoOpacity = s.LogoOpacity

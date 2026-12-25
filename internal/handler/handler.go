@@ -3,6 +3,7 @@ package handler
 import (
 	"database/sql"
 	"encoding/hex"
+	"github.com/calnode/calnode/internal/branding"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -21,6 +22,7 @@ import (
 )
 
 type Handler struct {
+	sites             branding.Sites
 	ravenCalendarMu   sync.RWMutex
 	db                *sql.DB
 	logger            *slog.Logger

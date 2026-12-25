@@ -460,6 +460,7 @@
 			},
 			"reassignTo": "Reassign to…",
 			"reassign": "Reassign",
+			"cohost": "Co-host",
 			"cancelMeeting": "Cancel meeting",
 			"noTargets": "No other active members to reassign to — meetings can only be cancelled.",
 			"cancelAll": "Cancel all remaining",
@@ -1576,6 +1577,7 @@
 	"eventTypeEditor": {
 		"headTitle": "{name} — Event Type — Calnode",
 		"back": "Event Types",
+		"unavailableLink": "This booking link is unavailable. Check the event slug and guest site settings.",
 		"previewTooltip": "Preview booking page",
 		"tabs": {
 			"general": "General",
@@ -1613,6 +1615,10 @@
 		"general": {
 			"section": "General",
 			"name": "Name",
+			"teamPage": "Team page",
+			"teamPageNone": "No team page",
+			"teamPageUnavailable": "Team no longer eligible",
+			"teamPageHint": "Only active, public events appear. The owner and all hosts must be active members of the team.",
 			"directoryOrder": "Directory order",
 			"directoryOrderHint": "Orders this event on the public person and team pages only — not on the admin list or the booking page. Lower numbers come first; equal numbers sort by name.",
 			"bookingLink": "Booking link",
@@ -1726,6 +1732,9 @@
 			"minNoticeHint": "e.g. 60 = bookings must be 1h+ in future",
 			"bookingWindow": "Booking window (days)",
 			"bookingWindowHint": "How far ahead people can book. 0 = unlimited",
+			"maxGuests": "Additional guests per booking",
+			"maxGuestsHint": "Allow up to ten extra email addresses. Set to 0 to turn off.",
+			"maxGuestsDisabled": "Available for free events when Calnode sends invitations.",
 			"maxActive": "Max active bookings per person",
 			"maxActiveHint": "Upcoming bookings one attendee (by email) can hold. 0 = unlimited"
 		},
@@ -1821,6 +1830,7 @@
 			"name": "Name is required.",
 			"duration": "Duration must be at least 5 minutes.",
 			"slotInterval": "Slot interval must be at least 1 minute.",
+			"maxGuests": "Enter a whole number from 0 to 10 for additional guests.",
 			"maxActive": "Max active bookings cannot be negative (0 = unlimited).",
 			"rotation": "Add at least one person to the rotation",
 			"collective": "Add at least one required host (someone who always attends)"

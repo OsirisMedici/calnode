@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/calnode/calnode/internal/calendar"
 )
 
 // do issues one WebDAV request with HTTP Basic auth and returns the status, body, and any
@@ -70,7 +72,7 @@ func (c *Client) propfind(ctx context.Context, rawURL, username, password, depth
 			continue
 		}
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
-			return nil, cur, fmt.Errorf("caldav: authentication failed (status %d) — check the username and app password", status)
+			return nil, cur, fmt.Errorf("caldav: authentication failed (status %d) — check the username and app password: %w", status, calendar.ErrReauthRequired)
 		}
 		if status != http.StatusMultiStatus && status != http.StatusOK {
 			return nil, cur, fmt.Errorf("caldav: PROPFIND %s returned status %d", cur, status)
@@ -130,6 +132,13 @@ type msPropstat struct {
 }
 
 type msProp struct {
+	Privileges *struct {
+		Entries []struct {
+			All   *struct{} `xml:"DAV: all"`
+			Write *struct{} `xml:"DAV: write"`
+			Bind  *struct{} `xml:"DAV: bind"`
+		} `xml:"DAV: privilege"`
+	} `xml:"DAV: current-user-privilege-set"`
 	CurrentUserPrincipal hrefHolder       `xml:"DAV: current-user-principal"`
 	CalendarHomeSet      hrefHolder       `xml:"urn:ietf:params:xml:ns:caldav calendar-home-set"`
 	DisplayName          string           `xml:"DAV: displayname"`
@@ -166,4 +175,18 @@ func (r msResponse) okProp() msProp {
 		return r.Propstats[0].Prop
 	}
 	return msProp{}
+}
+
+// Servers that advertise privileges can expose read-only shared calendars.
+// Legacy servers may omit this optional property entirely.
+func (p msProp) writable() bool {
+	if p.Privileges == nil {
+		return true
+	}
+	for _, priv := range p.Privileges.Entries {
+		if priv.All != nil || priv.Write != nil || priv.Bind != nil {
+			return true
+		}
+	}
+	return false
 }

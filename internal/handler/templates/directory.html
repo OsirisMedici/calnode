@@ -5,6 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{{.Title}}</title>
+{{if .CanonicalURL}}
+<link rel="canonical" href="{{.CanonicalURL}}">
+<meta property="og:url" content="{{.CanonicalURL}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{.BusinessName}}">
+<meta property="og:title" content="{{.Title}}">
+<meta property="og:description" content="{{.Subtitle}}">
+{{end}}
 {{template "demoNoindex" .}}
 {{template "trackingHead" .}}
 {{.HeadHTML}}
@@ -55,7 +63,7 @@ body {
 .dir-item-name a:hover { text-decoration: underline; }
 .dir-item-meta { color: #6b7280; font-size: 0.8125rem; margin: 0.2rem 0 0; }
 .dir-book {
-  flex-shrink: 0; background: #111827; color: #fff; font-weight: 600; font-size: 0.875rem;
+  flex-shrink: 0; {{if .AccentColor}}background: {{.AccentColor}}; color: {{.AccentForeground}};{{else}}background: #111827; color: #fff;{{end}} font-weight: 600; font-size: 0.875rem;
   padding: 0.55rem 1.1rem; border-radius: 0.5rem; text-decoration: none; white-space: nowrap;
 }
 .dir-empty { color: #6b7280; margin: 1.25rem 0 0; }

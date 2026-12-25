@@ -85,6 +85,7 @@ func shadowedEnv(entries []envEntry) []string {
 func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logger) (*handler.Handler, func()) {
 	h := handler.New(db, logger)
 	h.SetBaseURL(cfg.BaseURL)
+	h.SetGuestSites(cfg.GuestSites)
 	h.SetPublicBaseURL(cfg.PublicBaseURL)
 	// DATA_DIR, defaulting to the relative "data" every deployment has always used.
 	// The fallback is repeated here because tests build a Config literal that skips
@@ -187,8 +188,10 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 		if publicURL == "" {
 			publicURL = cfg.BaseURL
 		}
-		wrk := worker.New(db, whs, logger, worker.WithMailer(live), worker.WithPublicURL(publicURL))
+		wrk := worker.New(db, whs, logger, worker.WithMailer(live), worker.WithPublicURL(publicURL), worker.WithGuestSites(cfg.GuestSites))
 		// Notetaker jobs live in the handler package (they need LLM/S3/encKey).
+		wrk.RegisterHandler("guest.invite", h.JobGuestInvitation)
+		wrk.RegisterHandler("conference.invite", h.JobConferenceInvite)
 		wrk.RegisterHandler("notetaker.transcribe", h.JobNotetakerTranscribe)
 		wrk.RegisterHandler("notetaker.summarize", h.JobNotetakerSummarize)
 		go wrk.Run(ctx)
@@ -523,6 +526,8 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("POST /v1/event-types/{slug}/assistant", cors(assistantRL(h.BookingAssistant)))
 	mux.HandleFunc("OPTIONS /v1/event-types/{slug}/assistant", cors(func(http.ResponseWriter, *http.Request) {}))
 
+	mux.HandleFunc("GET /v1/event-types/{slug}/conversions", h.RequireAuth(h.GuestConversionTotals))
+
 	// Intake questions
 	mux.HandleFunc("GET /v1/event-types/{slug}/questions", cors(h.ListQuestions))
 	mux.HandleFunc("GET /v1/event-types/{slug}/questions/admin", h.RequireAuth(h.ListQuestionsAdmin))
@@ -573,6 +578,7 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("DELETE /v1/recordings/{id}", h.RequireAuth(h.DeleteRecording))
 
 	// Manage booking (reschedule / cancel via token link)
+	mux.HandleFunc("POST /manage/slots", manageRL(h.ManageSlots))
 	mux.HandleFunc("GET /manage/{token}", manageRL(h.ManagePage))
 	mux.HandleFunc("POST /manage/{token}/reschedule", manageRL(h.RescheduleByToken))
 	mux.HandleFunc("POST /manage/{token}/cancel", manageRL(h.CancelByToken))
@@ -599,6 +605,7 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("GET /v1/zoom/connect", h.RequireAuth(h.ConnectZoom))
 	mux.HandleFunc("GET /v1/zoom/callback", h.ZoomCallback)
 	mux.HandleFunc("GET /v1/zoom/status", h.RequireAuth(h.ZoomStatus))
+	mux.HandleFunc("POST /v1/zoom/bookings/{id}/recover", settingsRL(h.RequireAuth(h.RecoverZoomMeeting)))
 	mux.HandleFunc("DELETE /v1/zoom", h.RequireAuth(h.DisconnectZoom))
 
 	// Stripe payment webhook — public, authenticated by the signing secret (no session
@@ -659,7 +666,7 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 		logger.Info("trusting forwarded headers from proxies", "cidrs", cfg.TrustedProxyCIDRs)
 	}
 
-	return TrustClientIP(trustedProxies)(RequestID(Logging(logger, Recover(logger, SameOriginCheck(mux))))), drain
+	return TrustClientIP(trustedProxies)(RequestID(Logging(logger, Recover(logger, SameOriginCheck(h.GuestDomains(mux)))))), drain
 }
 
 // seedSMTPToDB writes env-var SMTP settings into the DB on first boot so they

@@ -133,7 +133,7 @@ func TestGuestMoveRechecksAssignedCalendars(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, db, key, owner := setupWorkspaceWithDB(t)
 			_, eventID := seedEventTypeHTTP(t, h, key)
-			calendarCheckExec(t, db, "UPDATE event_types SET buffer_after_minutes=15, routing_mode='round_robin' WHERE id=?", eventID)
+			calendarCheckExec(t, db, "UPDATE event_types SET buffer_before_minutes=15, routing_mode='round_robin' WHERE id=?", eventID)
 			calendarCheckExec(t, db, "INSERT INTO users (id,email,name,iana_timezone) VALUES ('other','other@example.invalid','Other','UTC')")
 			seedFullAvailabilityDB(t, db, "other")
 			calendarCheckExec(t, db, `INSERT INTO bookings(id,event_type_id,host_id,start_at,end_at,status)

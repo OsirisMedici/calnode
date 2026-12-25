@@ -70,14 +70,16 @@ type Attendee struct {
 
 // Answer is a booker's response to a custom event-type question.
 type Answer struct {
-	QuestionID string
-	Value      string
+	QuestionID string `json:"question_id"`
+	Value      string `json:"value"`
+	Revision   string `json:"revision,omitempty" jsonschema:"echo the revision from get_event_type for this question"`
 }
 
 // CreateParams is the input to Service.Create.
 type CreateParams struct {
-	GuestPage   bool // Anonymous standard-page or embedded booking.
-	EventTypeID string
+	CountConversion bool // Per-submission opt-in, never stored on a booking.
+	GuestPage       bool // Anonymous standard-page or embedded booking.
+	EventTypeID     string
 	// HostIDs are the candidate hosts. For RoutingMode "round_robin" Create picks
 	// ONE free candidate (least-loaded for this event type; the slice order breaks
 	// ties). For any other mode every candidate must be free and host_id is set to
@@ -101,7 +103,8 @@ type CreateParams struct {
 	LocationValue string
 	LocationType  string
 	Organizer     Attendee
-	Answers       []Answer
+	GuestEmails   []string
+	Answers       []Answer // Non-nil after intake validation, including a form with no answers.
 	// MaxActivePerInvitee caps how many active (upcoming, non-cancelled) bookings
 	// the organizer's email may already hold for this event type. 0 = unlimited.
 	MaxActivePerInvitee int

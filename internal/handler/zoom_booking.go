@@ -45,8 +45,8 @@ func (h *Handler) bookingZoomLink(ctx context.Context, zc zoomMeetingWriter, boo
 	var claimed string
 	err = h.db.QueryRowContext(ctx, `
         INSERT INTO zoom_booking_sync(booking_id,owner_id)
-        SELECT id,? FROM bookings WHERE id=? AND status='confirmed' AND zoom_meeting_id=''
-        ON CONFLICT(booking_id) DO NOTHING RETURNING booking_id`, hostID, bookingID).Scan(&claimed)
+        SELECT id,? FROM bookings WHERE id=? AND host_id=? AND status='confirmed' AND zoom_meeting_id=''
+        ON CONFLICT(booking_id) DO NOTHING RETURNING booking_id`, hostID, bookingID, hostID).Scan(&claimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		status, id, link, err = read(ctx)
 		if err == nil && status == "confirmed" && id != "" {
@@ -77,11 +77,12 @@ func (h *Handler) bookingZoomLink(ctx context.Context, zc zoomMeetingWriter, boo
 		}
 		return ""
 	}
+	params.BookingID = bookingID
 	params.Start = start
 	params.DurationMinutes = int(end.Sub(start).Minutes())
 	join, mid, err := zc.CreateMeeting(ctx, hostID, params)
 	if err != nil {
-		h.logger.Error("zoom: create meeting", "error", err, "booking_id", bookingID)
+		h.logger.Error("zoom: create meeting could not be confirmed", "booking_id", bookingID)
 		return ""
 	}
 	// Preserve the returned ID even if the request has just timed out.
@@ -112,7 +113,7 @@ func (h *Handler) bookingZoomLink(ctx context.Context, zc zoomMeetingWriter, boo
 	}
 	if id != mid {
 		if err := zc.DeleteMeeting(saveCtx, hostID, mid); err != nil {
-			h.logger.Error("zoom: delete unused meeting", "error", err, "booking_id", bookingID)
+			h.logger.Error("zoom: delete unused meeting", "booking_id", bookingID)
 		}
 	}
 	if status == "confirmed" && id != "" {

@@ -597,7 +597,7 @@ func TestDuplicateEventType_handlesEveryEventTypeColumn(t *testing.T) {
 		"routing_mode": true, "rr_strategy": true,
 		"buffer_before_minutes": true, "buffer_after_minutes": true,
 		"min_notice_minutes": true, "max_future_days": true,
-		"max_active_bookings": true, "seat_limit": true,
+		"max_active_bookings": true, "max_guests": true, "seat_limit": true,
 		"is_public": true, "show_taken_slots": true,
 		"msg_confirmation": true, "msg_cancellation": true, "msg_reschedule": true,
 		"msg_reminder": true, "msg_greeting": true,

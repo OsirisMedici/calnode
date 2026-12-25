@@ -73,7 +73,7 @@ func TestRequiredCheckbox_isEnforced(t *testing.T) {
 
 	// Ticked — books.
 	rec = bookWithAnswer(t, h, slug, "2027-05-03T12:00:00Z", "c@example.com",
-		fmt.Sprintf(`[{"question_id":%q,"value":"yes"}]`, qid))
+		fmt.Sprintf(`[{"question_id":%q,"value":"yes","revision":%q}]`, qid, publicQuestionRevision(t, h, slug, qid)))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ticked required checkbox = %d; want 201 — %s", rec.Code, rec.Body.String())
 	}
@@ -96,7 +96,7 @@ func TestCheckboxAnswer_normalisedToYesNo(t *testing.T) {
 		start := fmt.Sprintf("2027-05-%02dT10:00:00Z", i+3)
 		email := fmt.Sprintf("n%d@example.com", i)
 		rec := bookWithAnswer(t, h, slug, start, email,
-			fmt.Sprintf(`[{"question_id":%q,"value":%q}]`, qid, c.sent))
+			fmt.Sprintf(`[{"question_id":%q,"value":%q,"revision":%q}]`, qid, c.sent, publicQuestionRevision(t, h, slug, qid)))
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("sent %q: %d — %s", c.sent, rec.Code, rec.Body.String())
 		}

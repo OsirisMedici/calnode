@@ -3,10 +3,13 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/calnode/calnode/internal/branding"
 	"github.com/calnode/calnode/internal/mailer"
 )
 
@@ -134,5 +137,40 @@ func TestSendTestEmail_wrongSlug(t *testing.T) {
 	h.RequireAuth(h.SendTestEmail)(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("wrong slug: got %d; want 404", rec.Code)
+	}
+}
+
+// A branded event's sample must preview the same language and site identity
+// as its real invitations, even when requested through the private admin host.
+func TestBrandedSampleEmail(t *testing.T) {
+	h, db, key, _ := setupWorkspaceWithDB(t)
+	stub := &stubMailer{}
+	h.SetMailer(stub, "https://admin.example")
+	slug, id := seedEventTypeHTTP(t, h, key)
+	if _, err := db.Exec(`UPDATE event_types SET location_type='zoom',location_value='https://zoom.us/s/10000?zak=private-start' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	sites, err := branding.ParseSites(fmt.Sprintf(`[{"origin":"https://oliva.example","name":"Estudio Oliva","locale":"es","events":{%q:%q}}]`, slug, id), "https://admin.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetGuestSites(sites)
+	for _, kind := range []string{"confirmation", "reschedule", "reminder", "cancellation"} {
+		t.Run(kind, func(t *testing.T) {
+			req := authReq(http.MethodPost, "/v1/event-types/"+slug+"/test-email", `{"type":"`+kind+`"}`, key)
+			req.SetPathValue("slug", slug)
+			rec := httptest.NewRecorder()
+			h.RequireAuth(h.SendTestEmail)(rec, req)
+			msg := stub.lastMsg
+			if rec.Code != 200 || len(msg.To) != 1 || !strings.HasPrefix(msg.Subject, "[TEST] ") {
+				t.Fatal("sample delivery failed")
+			}
+			if !strings.Contains(msg.HTML, `lang="es"`) || !strings.Contains(msg.HTML, "Estudio Oliva") {
+				t.Error("missing guest site branding or language")
+			}
+			if strings.Contains(msg.HTML+msg.Text, "private-start") || strings.Contains(msg.HTML+msg.Text, "admin.example") {
+				t.Error("private location or admin host appeared in sample")
+			}
+		})
 	}
 }

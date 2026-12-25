@@ -138,20 +138,16 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	}
 	defer resp.Body.Close()
 
-	recovering := resp.StatusCode == http.StatusConflict && reqBody.ID != ""
-	if recovering {
-		// A prior POST can succeed after its response is lost. Read back the
-		// exact resource instead of issuing a second attendee invitation.
-		existing, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			c.apiBase+"/calendars/"+url.PathEscape(calID)+"/events/"+reqBody.ID, nil)
+	if resp.StatusCode == http.StatusConflict && reqBody.ID != "" {
+		// Use the same ownership checks as the read-before-retry path.
+		id, link, err := c.readBookingEvent(ctx, hc, calID, reqBody.ID, p)
 		if err != nil {
 			return "", "", "", err
 		}
-		resp, err = hc.Do(existing)
-		if err != nil {
-			return "", "", "", fmt.Errorf("gcal: read existing event: %w", err)
+		if id == "" {
+			return "", "", "", fmt.Errorf("gcal: conflicting event unavailable")
 		}
-		defer resp.Body.Close()
+		return id, link, calID, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", "", "", fmt.Errorf("gcal: create or recover event status %d", resp.StatusCode)
@@ -163,13 +159,6 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	}
 	if evResp.ID == "" || evResp.Status == "cancelled" || (reqBody.ID != "" && evResp.ID != reqBody.ID) {
 		return "", "", "", fmt.Errorf("gcal: missing or mismatched calendar event")
-	}
-	if recovering {
-		start, startErr := time.Parse(time.RFC3339, evResp.Start.DateTime)
-		end, endErr := time.Parse(time.RFC3339, evResp.End.DateTime)
-		if startErr != nil || endErr != nil || !start.Equal(p.Start) || !end.Equal(p.End) {
-			return "", "", "", fmt.Errorf("gcal: existing event has different times")
-		}
 	}
 	return evResp.ID, evResp.meetLink(), calID, nil
 }
@@ -185,14 +174,9 @@ func (c *Client) UpdateEvent(ctx context.Context, userID, calendarID, eventID st
 	if err != nil || hc == nil {
 		return err
 	}
-	// Act on the calendar the event was created in, not wherever the destination points
-	// now. Empty means the booking predates that being recorded, so fall back.
-	//
-	// Limitation: this only rescues a change of calendar WITHIN the connected account. If
-	// the host moves their destination to a different account entirely, hc is that other
-	// account's client and the old event is out of reach - correcting that needs the
-	// account recorded too, which is a bigger change than the bug currently justifies.
-	if calendarID != "" {
+	// Legacy calls supply their recorded calendar directly. A pinned
+	// booking already resolves both the account and calendar together.
+	if _, _, pinned := calendar.EventDestination(ctx); !pinned && calendarID != "" {
 		calID = calendarID
 	}
 
@@ -236,14 +220,9 @@ func (c *Client) CancelEvent(ctx context.Context, userID, calendarID, eventID st
 	if err != nil || hc == nil {
 		return err
 	}
-	// Act on the calendar the event was created in, not wherever the destination points
-	// now. Empty means the booking predates that being recorded, so fall back.
-	//
-	// Limitation: this only rescues a change of calendar WITHIN the connected account. If
-	// the host moves their destination to a different account entirely, hc is that other
-	// account's client and the old event is out of reach - correcting that needs the
-	// account recorded too, which is a bigger change than the bug currently justifies.
-	if calendarID != "" {
+	// Legacy calls supply their recorded calendar directly. A pinned
+	// booking already resolves both the account and calendar together.
+	if _, _, pinned := calendar.EventDestination(ctx); !pinned && calendarID != "" {
 		calID = calendarID
 	}
 
@@ -262,6 +241,153 @@ func (c *Client) CancelEvent(ctx context.Context, userID, calendarID, eventID st
 	// 204 No Content = deleted; 410 Gone = already deleted — both are fine.
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusGone {
 		return fmt.Errorf("gcal: cancel event status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// MeetingLink fetches the result of an asynchronous conferenceData request.
+func (c *Client) MeetingLink(ctx context.Context, userID, eventID string) (string, error) {
+	hc, cal, err := c.DestinationClient(ctx, userID)
+	if err != nil || hc == nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiBase+"/calendars/"+url.PathEscape(cal)+"/events/"+url.PathEscape(eventID), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("gcal: lookup conference status %d", resp.StatusCode)
+	}
+	var event calEventResp
+	if err := json.NewDecoder(resp.Body).Decode(&event); err != nil {
+		return "", err
+	}
+	if event.ID != eventID || event.Status == "cancelled" {
+		return "", fmt.Errorf("gcal: conference unavailable")
+	}
+	return event.meetLink(), nil
+}
+
+// ReadBookingEvent reads the host-specific event from the pinned calendar.
+// It is used after a lost response, including when a booking has since moved.
+func (c *Client) ReadBookingEvent(ctx context.Context, user string, p calendar.CreateEventParams) (string, string, error) {
+	id := p.EventKey(user)
+	if _, cal, ok := calendar.EventDestination(ctx); !ok || cal == "" || id == "" {
+		return "", "", fmt.Errorf("gcal: missing booking destination")
+	}
+	hc, cal, err := c.DestinationClient(ctx, user)
+	if err != nil {
+		return "", "", err
+	}
+	return c.readBookingEvent(ctx, hc, cal, id, p)
+}
+
+func (c *Client) readBookingEvent(ctx context.Context, hc *http.Client, cal, id string, p calendar.CreateEventParams) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiBase+"/calendars/"+url.PathEscape(cal)+"/events/"+id, nil)
+	if err != nil {
+		return "", "", err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", "", nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("gcal: original event lookup status %d", resp.StatusCode)
+	}
+	var ev calEventResp
+	if err := json.NewDecoder(resp.Body).Decode(&ev); err != nil {
+		return "", "", err
+	}
+	start, e1 := time.Parse(time.RFC3339, ev.Start.DateTime)
+	end, e2 := time.Parse(time.RFC3339, ev.End.DateTime)
+	if ev.ID != id || ev.Status == "cancelled" || e1 != nil || e2 != nil || !start.Equal(p.Start) || !end.Equal(p.End) {
+		return "", "", fmt.Errorf("gcal: original event does not match booking")
+	}
+	return id, ev.meetLink(), nil
+}
+
+// FillLocation changes only a missing location and retains all original
+// recipients. Never send updates from the private copy of another invite.
+func (c *Client) FillLocation(ctx context.Context, user string, p calendar.LocationUpdate) error {
+	_, dest, ok := calendar.EventDestination(ctx)
+	if !ok || dest == "" || p.EventID != p.EventKey(user) || p.Current == nil {
+		return calendar.ErrLocationConflict
+	}
+	hc, cal, err := c.DestinationClient(ctx, user)
+	if err != nil {
+		return err
+	}
+	if hc == nil || cal != dest {
+		return calendar.ErrLocationConflict
+	}
+	endpoint := c.apiBase + "/calendars/" + url.PathEscape(cal) + "/events/" + url.PathEscape(p.EventID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var event struct {
+		calEventResp
+		ETag      string             `json:"etag"`
+		Location  string             `json:"location"`
+		Attendees []calEventAttendee `json:"attendees"`
+		Omitted   bool               `json:"attendeesOmitted"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&event) != nil || event.ID != p.EventID || event.Status != "confirmed" || event.Omitted {
+		return calendar.ErrLocationConflict
+	}
+	var attendees []string
+	for _, a := range event.Attendees {
+		attendees = append(attendees, a.Email)
+	}
+	start, e1 := time.Parse(time.RFC3339, event.Start.DateTime)
+	end, e2 := time.Parse(time.RFC3339, event.End.DateTime)
+	if e1 != nil || e2 != nil || !p.Matches(start, end, attendees) {
+		return calendar.ErrLocationConflict
+	}
+	if event.Location == p.Location || event.meetLink() == p.Location {
+		return nil
+	}
+	if event.Location != "" || event.meetLink() != "" || event.ETag == "" || event.ETag == "*" {
+		return calendar.ErrLocationConflict
+	}
+	updates := "none"
+	if p.OrganizerEmail != "" {
+		updates = "all"
+	}
+	body, err := json.Marshal(map[string]string{"location": p.Location})
+	if err != nil {
+		return err
+	}
+	patch, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint+"?sendUpdates="+updates, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	patch.Header.Set("If-Match", event.ETag)
+	patch.Header.Set("Content-Type", "application/json")
+	if err := p.Current(ctx); err != nil {
+		return err
+	}
+	result, err := hc.Do(patch)
+	if err != nil {
+		return err
+	}
+	defer result.Body.Close()
+	if result.StatusCode != http.StatusOK {
+		return calendar.ErrLocationConflict
 	}
 	return nil
 }

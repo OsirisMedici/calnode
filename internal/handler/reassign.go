@@ -28,13 +28,14 @@ func (h *Handler) ListUserUpcomingBookings(w http.ResponseWriter, r *http.Reques
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	rows, err := h.db.QueryContext(r.Context(), `
-		SELECT b.id, b.start_at, b.end_at, et.name, et.slug,
+		SELECT b.id, b.start_at, b.end_at, et.name, et.slug, b.host_id=?,
 		       COALESCE(a.name,''), COALESCE(a.email,'')
 		FROM bookings b
 		JOIN event_types et ON et.id = b.event_type_id
 		LEFT JOIN booking_attendees a ON a.booking_id = b.id AND a.is_organizer = 1
-		WHERE b.host_id = ? AND b.status != 'cancelled' AND b.end_at > ?
-		ORDER BY b.start_at ASC`, hostID, now)
+		WHERE (b.host_id = ? OR EXISTS(SELECT 1 FROM booking_hosts bh WHERE bh.booking_id=b.id AND bh.user_id=?))
+		  AND b.status != 'cancelled' AND julianday(b.end_at) > julianday(?)
+		ORDER BY b.start_at ASC`, hostID, hostID, hostID, now)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "list upcoming bookings: query", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -48,13 +49,14 @@ func (h *Handler) ListUserUpcomingBookings(w http.ResponseWriter, r *http.Reques
 		EndAt         string `json:"end_at"`
 		EventTypeName string `json:"event_type_name"`
 		EventTypeSlug string `json:"event_type_slug"`
+		IsPrimary     bool   `json:"is_primary"`
 		AttendeeName  string `json:"attendee_name"`
 		AttendeeEmail string `json:"attendee_email"`
 	}
 	out := []row{}
 	for rows.Next() {
 		var x row
-		if err := rows.Scan(&x.ID, &x.StartAt, &x.EndAt, &x.EventTypeName, &x.EventTypeSlug,
+		if err := rows.Scan(&x.ID, &x.StartAt, &x.EndAt, &x.EventTypeName, &x.EventTypeSlug, &x.IsPrimary,
 			&x.AttendeeName, &x.AttendeeEmail); err != nil {
 			continue
 		}
@@ -64,7 +66,7 @@ func (h *Handler) ListUserUpcomingBookings(w http.ResponseWriter, r *http.Reques
 }
 
 // ReassignBooking handles POST /v1/bookings/{id}/reassign (admin).
-// Body: {"host_id":"<userId>"}. Moves the booking to another active host,
+// Body: {"host_id":"<userId>","from_host_id":"<optional seat>"}. Defaults to the primary,
 // checking the new host is free at that time, then (async) moves the Google
 // Calendar event and notifies the attendee and the new host.
 func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +78,8 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
 	var req struct {
-		HostID string `json:"host_id"`
+		HostID     string `json:"host_id"`
+		FromHostID string `json:"from_host_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.HostID == "" {
 		h.writeError(w, http.StatusBadRequest, "host_id is required")
@@ -86,7 +89,7 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 	// The new host must exist and be active (not archived).
 	var dummy int
 	err := h.db.QueryRowContext(r.Context(),
-		`SELECT 1 FROM users WHERE id = ? AND archived_at IS NULL`, req.HostID).Scan(&dummy)
+		`SELECT 1 FROM users WHERE id = ? AND archived_at IS NULL AND id NOT IN `+ravenServiceUserIDs, req.HostID).Scan(&dummy)
 	if errors.Is(err, sql.ErrNoRows) {
 		h.writeError(w, http.StatusBadRequest, "new host not found or archived")
 		return
@@ -97,18 +100,18 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Capture the old host + calendar event + summary fields before the move.
-	var oldHostID, extEventID, extCalendarID, extProvider, etName, orgName, orgEmail, orgLocale string
+	// Capture the intended seat and notification details. The service snapshots
+	// the old calendar destination inside the seat replacement transaction.
+	var primaryHostID, etName, orgName, orgEmail, orgLocale, startAt, endAt, updatedAt string
+	var et bookableEventType
 	err = h.db.QueryRowContext(r.Context(), `
-		SELECT b.host_id, COALESCE(b.external_event_id,''), COALESCE(bh.external_calendar_id,''),
-		       COALESCE(bh.external_provider,''),
+		SELECT b.host_id, b.start_at, b.end_at, b.updated_at, et.buffer_before_minutes, et.buffer_after_minutes,
 		       et.name, COALESCE(a.name,''), COALESCE(a.email,''), COALESCE(a.locale,'')
 		FROM bookings b
 		JOIN event_types et ON et.id = b.event_type_id
 		LEFT JOIN booking_attendees a ON a.booking_id = b.id AND a.is_organizer = 1
-		LEFT JOIN booking_hosts bh ON bh.booking_id = b.id AND bh.user_id = b.host_id
 		WHERE b.id = ?`, id).
-		Scan(&oldHostID, &extEventID, &extCalendarID, &extProvider, &etName, &orgName, &orgEmail, &orgLocale)
+		Scan(&primaryHostID, &startAt, &endAt, &updatedAt, &et.BufferBeforeMinutes, &et.BufferAfterMinutes, &etName, &orgName, &orgEmail, &orgLocale)
 	if errors.Is(err, sql.ErrNoRows) {
 		h.writeError(w, http.StatusNotFound, "booking not found")
 		return
@@ -119,7 +122,41 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := h.bookingSvc.ReassignHost(r.Context(), id, req.HostID)
+	if req.FromHostID == "" {
+		req.FromHostID = primaryHostID
+	}
+	primary := req.FromHostID == primaryHostID
+	if req.FromHostID != req.HostID {
+		start, errStart := time.Parse(time.RFC3339Nano, startAt)
+		end, errEnd := time.Parse(time.RFC3339Nano, endAt)
+		if errStart != nil || errEnd != nil || !validTimingPolicy(nil, &et.BufferBeforeMinutes, &et.BufferAfterMinutes) {
+			h.writeError(w, http.StatusConflict, "review this booking's time before reassigning it")
+			return
+		}
+		if _, _, err := h.calendarFreeHosts(r.Context(), &et, []string{req.HostID}, nil, nil, start, end); err != nil {
+			if errors.Is(err, errSlotUnavailable) {
+				h.writeError(w, http.StatusConflict, "the chosen host is busy at that time")
+			} else {
+				h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())
+			}
+			return
+		}
+	}
+	updated, err := h.bookingSvc.ReassignSeat(r.Context(), id, booking.SeatChange{
+		FromHostID: req.FromHostID, ToHostID: req.HostID, AdminID: actor.ID, UpdatedAt: updatedAt,
+	})
+	if errors.Is(err, booking.ErrFixedPage) {
+		h.writeError(w, http.StatusConflict, "This Raven calendar has a fixed host. Cancel the appointment before changing calendars.")
+		return
+	}
+	if errors.Is(err, booking.ErrSeatChanged) {
+		h.writeError(w, http.StatusConflict, "booking or access changed; reload before reassigning")
+		return
+	}
+	if errors.Is(err, booking.ErrHostCleanupPending) {
+		h.writeError(w, http.StatusConflict, "the chosen host's previous calendar event is still being removed")
+		return
+	}
 	if errors.Is(err, booking.ErrDoubleBooked) {
 		h.writeError(w, http.StatusConflict, "the chosen host already has a booking at that time")
 		return
@@ -143,6 +180,9 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.writeJSON(w, http.StatusOK, toBookingJSON(updated))
+	if req.HostID == req.FromHostID {
+		return
+	}
 
 	// Side effects: move the calendar event and notify attendee + new host.
 	bCopy := *updated
@@ -150,42 +190,32 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 	go func() { // #nosec G118 -- deliberately its own context.Background(); the request context is cancelled the moment this handler returns
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		defer h.nudgeCalendarReconcile()
 
-		// Move the Google Calendar event: remove from the old host, recreate on
-		// the new host, and persist the new event ID (clearing it if recreation
-		// produced nothing, e.g. the new host has no destination calendar).
+		// The reconciler removes the previous event using its original
+		// destination. Provider retries share the same booking and host key.
 		inviteMode := bCopy.InviteDelivery
 		if gc := h.getCal(); gc != nil {
-			if extEventID != "" {
-				// Reassignment cancels on the OLD host's calendar. Their stamped provider
-				// routes it ("" falls back to id recognition, then their destination).
-				if err := gc.CancelEvent(ctx, oldHostID, extCalendarID, extEventID, extProvider); err != nil {
-					h.logger.Error("reassign: delete old calendar event", "error", err, "booking_id", bCopy.ID)
-				}
-			}
 			loc := i18n.Get(orgLocale) // nil (→ English) if empty/unrecognized; i18n.Locale.T handles nil safely
 			newEventID, _, newCalID, newProvider, err := gc.CreateEvent(ctx, newHostID, calendar.CreateEventParams{
+				BookingID:      bCopy.ID,
 				Summary:        loc.Tf("calendar_event_summary", etName, orgName),
 				Description:    loc.Tf("calendar_event_booking_id", bCopy.ID),
 				Location:       bCopy.LocationValue, // keep the existing Meet link (don't mint a new one)
 				Start:          bCopy.StartAt,
 				End:            bCopy.EndAt,
 				OrganizerName:  orgName,
-				OrganizerEmail: calendarInvitee(inviteMode, orgEmail),
+				OrganizerEmail: calendarInvitee(inviteMode, orgEmail, primary),
 			})
 			if err != nil {
 				h.logger.Error("reassign: create new calendar event", "error", err, "booking_id", bCopy.ID)
-			} else {
-				if _, err := h.db.ExecContext(ctx,
-					`UPDATE bookings SET external_event_id = ? WHERE id = ?`, newEventID, bCopy.ID); err != nil {
-					h.logger.Error("reassign: persist new event id", "error", err, "booking_id", bCopy.ID)
-				}
-				if _, err := h.db.ExecContext(ctx,
-					`UPDATE booking_hosts SET external_event_id = ?, external_calendar_id = ?,
-					 external_provider = ?
-					 WHERE booking_id = ? AND is_primary = 1`,
-					newEventID, newCalID, newProvider, bCopy.ID); err != nil {
+			} else if newEventID != "" {
+				if err := h.saveHostEvent(ctx, bCopy.ID, newHostID, newEventID, newCalID, newProvider, bCopy.StartAt, bCopy.EndAt); err != nil {
 					h.logger.Error("reassign: persist host event id", "error", err, "booking_id", bCopy.ID)
+				} else if primary {
+					if _, err := h.db.ExecContext(ctx, `UPDATE bookings SET external_event_id=? WHERE id=? AND host_id=? AND status='confirmed'`, newEventID, bCopy.ID, newHostID); err != nil {
+						h.logger.Error("reassign: persist new event id", "error", err, "booking_id", bCopy.ID)
+					}
 				}
 			}
 		}
@@ -209,14 +239,16 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 		switch inviteMode {
 		case booking.InviteByCalnode:
 			h.applyInviteDelivery(ctx, &d, inviteMode, newHostID)
-			d.ICSSequence = int(time.Now().Unix())
+			d.ICSSequence = h.inviteSequence(ctx, &bCopy)
 		case booking.InviteByNone:
 			h.applyInviteDelivery(ctx, &d, inviteMode, newHostID)
 		}
 		prefs := h.hostPrefsOrDefault(ctx, bCopy.ID, newHostID)
-		if prefs.NotifyConfirmation {
+		if primary && prefs.NotifyConfirmation {
 			if err := mailer.SendConfirmationToAttendee(ctx, h.mailer, d); err != nil {
 				h.logger.Error("reassign: email attendee", "error", err, "booking_id", bCopy.ID)
+			} else {
+				h.awaitConference(ctx, &bCopy, d)
 			}
 		}
 		if prefs.NotifyHostBooking {
@@ -228,7 +260,7 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if h.webhookSvc != nil {
+		if primary && h.webhookSvc != nil {
 			if err := h.webhookSvc.Enqueue(ctx, "booking.rescheduled", webhook.BookingPayload{
 				ID:            bCopy.ID,
 				EventTypeSlug: d.EventTypeSlug,

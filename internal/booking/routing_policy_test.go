@@ -13,7 +13,7 @@ func TestWriteChecksApplyEventBuffers(t *testing.T) {
 	db := newTestDB(t)
 	host, other := seedHost(t, db), seedHost(t, db)
 	et := seedEventType(t, db, host)
-	if _, err := db.Exec("UPDATE event_types SET buffer_before_minutes=15,buffer_after_minutes=30 WHERE id=?", et); err != nil {
+	if _, err := db.Exec("UPDATE event_types SET buffer_before_minutes=30,buffer_after_minutes=15 WHERE id=?", et); err != nil {
 		t.Fatal(err)
 	}
 	svc := booking.New(db)
@@ -161,5 +161,75 @@ func TestRoutingSimultaneousClientPages(t *testing.T) {
 				t.Fatalf("winners=%d meetings=%d seats=%d distinct hosts=%d", winners, meetings, seats, distinct)
 			}
 		})
+	}
+}
+
+func TestRavenRespectsExistingCalnodeBuffers(t *testing.T) {
+	db := newTestDB(t)
+	host := seedHost(t, db)
+	event := seedEventType(t, db, host)
+	if _, err := db.Exec("UPDATE event_types SET buffer_before_minutes=15,buffer_after_minutes=30 WHERE id=?", event); err != nil {
+		t.Fatal(err)
+	}
+	svc := booking.New(db)
+	b, err := svc.Create(t.Context(), booking.CreateParams{EventTypeID: event, HostIDs: []string{host}, StartAt: slot(10, 0), EndAt: slot(10, 30), Organizer: booking.Attendee{Name: "Guest", Email: "guest@example.invalid"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve := func(id string, at time.Time, dry bool) error {
+		_, err := svc.ReserveCapacity(t.Context(), booking.CapacityCommand{ID: id, Scope: "other-client", DryRun: dry, Items: []booking.CapacityItem{{
+			ID: id, Session: id, Start: at, End: at.Add(15 * time.Minute), SeatLimit: 1, Keys: []booking.CapacityKey{{Key: "person:" + host, Capacity: 1}},
+		}}})
+		return err
+	}
+	for _, at := range []time.Time{slot(9, 45), slot(10, 30), slot(10, 45)} {
+		for _, dry := range []bool{true, false} {
+			if err := reserve(at.Format("1504"), at, dry); !errors.Is(err, booking.ErrDoubleBooked) {
+				t.Fatalf("Raven hold at %s dry=%v: %v", at, dry, err)
+			}
+		}
+	}
+	for _, at := range []time.Time{slot(9, 30), slot(11, 0)} {
+		if err := reserve(at.Format("1504"), at, false); err != nil {
+			t.Fatalf("touching boundary at %s: %v", at, err)
+		}
+	}
+	if err := svc.CancelByID(t.Context(), b.ID, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("released", slot(10, 45), false); err != nil {
+		t.Fatalf("cancelled booking retained its buffer: %v", err)
+	}
+}
+
+func TestConcurrentCrossEventBuffers(t *testing.T) {
+	db := newTestDB(t)
+	host := seedHost(t, db)
+	first, second := seedEventType(t, db, host), seedEventType(t, db, host)
+	if _, err := db.Exec("UPDATE event_types SET buffer_after_minutes=15 WHERE id=?", first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE event_types SET buffer_before_minutes=15 WHERE id=?", second); err != nil {
+		t.Fatal(err)
+	}
+	// Both calls fit individually. Their combined margins overlap by 15
+	// minutes, so either order must commit exactly one reservation.
+	svc := booking.New(db)
+	begin := make(chan struct{})
+	results := make(chan error, 2)
+	for _, item := range []struct {
+		id string
+		at time.Time
+	}{{first, slot(10, 0)}, {second, slot(10, 45)}} {
+		go func() {
+			<-begin
+			_, err := svc.Create(t.Context(), booking.CreateParams{EventTypeID: item.id, HostIDs: []string{host}, StartAt: item.at, EndAt: item.at.Add(30 * time.Minute), Organizer: booking.Attendee{Name: "Guest", Email: "guest@example.invalid"}})
+			results <- err
+		}()
+	}
+	close(begin)
+	a, b := <-results, <-results
+	if !(a == nil && errors.Is(b, booking.ErrDoubleBooked) || b == nil && errors.Is(a, booking.ErrDoubleBooked)) {
+		t.Fatalf("overlapping buffered bookings: %v, %v", a, b)
 	}
 }

@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Uwzględnij tę rezerwację w anonimowych statystykach.",
+  "guest_emails": "Dodatkowi goście (maksymalnie %d)",
+  "guest_hint": "Oddziel adresy przecinkami. Każdy gość dostanie osobne zaproszenie.",
+  "invalid_guest_list": "Sprawdź limit i wpisz różne adresy e-mail bez własnego adresu.",
+  "guest_name": "Gościu",
   "book_by_chat": "Zarezerwuj przez czat",
   "close": "Zamknij",
   "assistant_greeting": "Cześć! Powiedz mi w przybliżeniu, kiedy chcesz się spotkać — np. „w czwartek po południu” lub „w przyszłym tygodniu” — a znajdę termin. W każdej chwili możesz też użyć kalendarza.",
@@ -150,6 +155,7 @@
   "err_booking_limit": "Masz już maksymalną liczbę nadchodzących rezerwacji dla tego wydarzenia. Anuluj istniejącą rezerwację lub poczekaj na jej zakończenie przed kolejną rezerwacją.",
   "err_email_throttled": "Z tego adresu e-mail dokonywano ostatnio zbyt wielu rezerwacji. Spróbuj ponownie później.",
   "err_required_field": "wymagane pole %q nie zostało wypełnione",
+  "err_questions_changed": "Pytania dotyczące rezerwacji uległy zmianie. Odśwież stronę i sprawdź swoje odpowiedzi.",
   "err_required_checkbox": "pole %q musi zostać zaznaczone",
   "err_invalid_option": "nieprawidłowa opcja dla %[1]q: %[2]q nie jest dozwolonym wyborem",
   "assistant_unavailable": "Asystent rezerwacji jest w tej chwili niedostępny — wybierz termin z poniższego kalendarza.",

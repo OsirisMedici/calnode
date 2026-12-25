@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -57,8 +58,13 @@ func TestBookingStampsEventProvider(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("calendar event was not created")
 	}
+	// The provider signals before it returns, so the result is saved just after.
 	var provider string
-	if err := db.QueryRow(`SELECT COALESCE(external_provider,'') FROM booking_hosts WHERE external_event_id = 'event-id'`).Scan(&provider); err != nil {
+	err := errors.New("not read")
+	for deadline := time.Now().Add(5 * time.Second); err != nil && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		err = db.QueryRow(`SELECT COALESCE(external_provider,'') FROM booking_hosts WHERE external_event_id = 'event-id'`).Scan(&provider)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	if provider != "google" {

@@ -213,11 +213,21 @@ func (h *Handler) SetEventTypeHosts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	var fixed string
+	err = tx.QueryRowContext(r.Context(), `SELECT host_id FROM raven_fixed_pages WHERE event_type_id=?`, etID).Scan(&fixed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		h.writeError(w, 500, "internal error")
+		return
+	}
+	if fixed != "" && (len(req.Hosts) != 1 || req.Hosts[0].UserID != fixed || req.Hosts[0].Role != "required") {
+		h.writeError(w, http.StatusConflict, "This Raven calendar has a fixed host. Duplicate it for a different host.")
+		return
+	}
 	// Every host must be an existing, active member.
 	for _, hh := range req.Hosts {
 		var archivedAt sql.NullString
 		err := tx.QueryRowContext(r.Context(),
-			`SELECT archived_at FROM users WHERE id = ?`, hh.UserID).Scan(&archivedAt)
+			`SELECT archived_at FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, hh.UserID).Scan(&archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			h.writeError(w, http.StatusBadRequest, "host not found: "+hh.UserID)
 			return

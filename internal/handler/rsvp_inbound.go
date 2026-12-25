@@ -171,10 +171,11 @@ func (h *Handler) InboundEmailResend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	from, err := mail.ParseAddress(msg.From)
-	if err != nil || !strings.EqualFold(from.Address, bookerEmail) || !msg.SenderAuthenticated() {
+	if err != nil || !msg.SenderAuthenticated() {
 		ignore("not sent, verifiably, by this booking's booker")
 		return
 	}
+	isBooker := strings.EqualFold(from.Address, bookerEmail)
 	reply, err := mailer.ParseICSReply(msg.Raw)
 	if err != nil {
 		ignore("no calendar reply in message")
@@ -184,9 +185,29 @@ func (h *Handler) InboundEmailResend(w http.ResponseWriter, r *http.Request) {
 		ignore("reply is for a different event")
 		return
 	}
+	// Some clients omit SEQUENCE. That is unambiguous only for the first
+	// invitation. Once a meeting moves, a reply must identify its new slot.
+	sequence := 1
+	if reply.Sequence != nil {
+		sequence = *reply.Sequence
+	}
+	if !isBooker {
+		var current bool
+		err = h.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM booking_attendees a JOIN guest_invites g ON g.attendee_id=a.id
+         WHERE a.booking_id=? AND a.email=? COLLATE NOCASE AND a.is_organizer=0
+           AND g.delivered=g.revision AND g.revision=?)`, bookingID, from.Address, sequence).Scan(&current)
+		if err != nil {
+			h.writeError(w, 500, "could not load invitation")
+			return
+		}
+		if !current {
+			ignore("not a current guest invitation")
+			return
+		}
+	}
 	status := ""
 	for _, a := range reply.Attendees {
-		if strings.EqualFold(a.Email, bookerEmail) {
+		if strings.EqualFold(a.Email, from.Address) {
 			status = a.PartStat
 			break
 		}
@@ -196,14 +217,14 @@ func (h *Handler) InboundEmailResend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	changed, err := h.recordRSVP(ctx, bookingID, status)
+	changed, err := h.recordRSVP(ctx, bookingID, from.Address, status, sequence)
 	if err != nil {
 		h.logger.ErrorContext(ctx, "inbound email: record rsvp", "error", err, "booking_id", bookingID)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	h.writeJSON(w, http.StatusOK, map[string]string{"rsvp_status": status})
-	if changed {
+	if changed && isBooker {
 		h.enqueueRSVPWebhook(ctx, bookingID, status)
 	}
 }
@@ -235,13 +256,17 @@ func (h *Handler) bookingForReplyAddress(ctx context.Context, recipients []strin
 	return "", ""
 }
 
-// recordRSVP stores the booker's answer, reporting whether it changed. Resend retries and
+// recordRSVP stores one attendee’s answer, reporting whether it changed. Resend retries and
 // clients re-send the same answer, so an unchanged answer is a no-op, not a new event.
-func (h *Handler) recordRSVP(ctx context.Context, bookingID, status string) (bool, error) {
+func (h *Handler) recordRSVP(ctx context.Context, bookingID, email, status string, sequence int) (bool, error) {
 	res, err := h.db.ExecContext(ctx, `
 		UPDATE booking_attendees SET rsvp_status = ?, rsvp_at = ?
-		WHERE booking_id = ? AND is_organizer = 1 AND rsvp_status != ?`,
-		status, time.Now().UTC().Format(time.RFC3339), bookingID, status)
+		WHERE booking_id = ? AND email=? COLLATE NOCASE AND rsvp_status != ?
+          AND EXISTS (SELECT 1 FROM bookings WHERE id=? AND status='confirmed')
+          AND (is_organizer=1 OR EXISTS (
+            SELECT 1 FROM guest_invites g WHERE g.attendee_id=booking_attendees.id
+              AND g.delivered=g.revision AND g.revision=?))`,
+		status, time.Now().UTC().Format(time.RFC3339), bookingID, email, status, bookingID, sequence)
 	if err != nil {
 		return false, err
 	}

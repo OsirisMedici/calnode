@@ -10,6 +10,7 @@ import (
 	"github.com/calnode/calnode/internal/caldav"
 	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/calendar/microsoft"
+	"github.com/calnode/calnode/internal/gcal"
 )
 
 // stateSep separates the provider name from the userID inside the (encrypted)
@@ -52,8 +53,7 @@ func (h *Handler) ConnectCalendar(w http.ResponseWriter, r *http.Request) {
 // CalendarCallback handles GET /v1/calendar/callback (public — browser redirect from the provider).
 // Validates the encrypted state, exchanges the auth code, and persists tokens.
 //
-// Phase 1 resolves to the primary provider (Google). When a second provider is added,
-// the provider will be encoded in the state and resolved here.
+// Older untagged states use the primary provider. Tagged states must match.
 func (h *Handler) CalendarCallback(w http.ResponseWriter, r *http.Request) {
 	svc := h.getCal()
 	if svc == nil || !svc.Any() {
@@ -76,8 +76,10 @@ func (h *Handler) CalendarCallback(w http.ResponseWriter, r *http.Request) {
 	p := svc.Primary()
 	userID := raw
 	if i := strings.Index(raw, stateSep); i >= 0 {
-		if pr := svc.Provider(raw[:i]); pr != nil {
-			p = pr
+		p = svc.Provider(raw[:i])
+		if p == nil {
+			h.writeError(w, http.StatusBadRequest, "The original calendar provider is unavailable. Restart the connection.")
+			return
 		}
 		userID = raw[i+1:]
 	}
@@ -94,6 +96,10 @@ func (h *Handler) CalendarCallback(w http.ResponseWriter, r *http.Request) {
 
 	if err := p.Exchange(r.Context(), userID, code, "primary"); err != nil {
 		h.logger.ErrorContext(r.Context(), "calendar callback: exchange", "error", err, "user_id", userID)
+		if errors.Is(err, gcal.ErrNoAccountIdentity) {
+			h.writeError(w, http.StatusBadGateway, "Google did not identify your primary calendar. Check calendar access and reconnect.")
+			return
+		}
 		if errors.Is(err, microsoft.ErrNoAccountIdentity) {
 			h.writeError(w, http.StatusBadRequest, "Microsoft did not identify the account: add the profile and email scopes (or the ID-token email optional claim) in the Entra app registration, then connect again")
 			return
@@ -240,9 +246,7 @@ func (h *Handler) SetCalendarDestination(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	user, _ := userFromContext(r.Context())
-	// Account identity, not the {id} path value: that id is recreated on every token
-	// refresh, and opening the calendar picker can trigger one, so a page loaded moments
-	// earlier holds a dead id. The {id} stays in the route for URL shape only.
+	// A reconnect can replace the grant row. Address the account by identity.
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	var destReq struct {
 		Provider string `json:"provider"`
@@ -318,7 +322,7 @@ func (h *Handler) GetConnectionCalendars(w http.ResponseWriter, r *http.Request)
 	}
 	user, _ := userFromContext(r.Context())
 	// Keyed on account identity, not the {id} path value: a calendar_connections.id is
-	// volatile (recreated on token refresh, which listing calendars can itself trigger).
+	// volatile when the account reconnects.
 	provider := r.URL.Query().Get("provider")
 	account := r.URL.Query().Get("account")
 	if provider == "" {
@@ -374,6 +378,14 @@ func (h *Handler) PutConnectionCalendars(w http.ResponseWriter, r *http.Request)
 	if err := svc.SetAccountCalendars(r.Context(), user.ID, req.Provider, req.Account, req.Calendars); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			h.writeError(w, http.StatusNotFound, "calendar connection not found")
+			return
+		}
+		if calendar.IsReauthErr(err) {
+			h.writeError(w, http.StatusConflict, "Reconnect this calendar before saving changes.")
+			return
+		}
+		if errors.Is(err, calendar.ErrInvalidSelection) {
+			h.writeError(w, http.StatusUnprocessableEntity, "Reload your calendars and choose one writable destination.")
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "set connection calendars", "error", err)

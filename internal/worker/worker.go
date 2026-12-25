@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,7 +17,13 @@ import (
 	"github.com/calnode/calnode/internal/mailer"
 	"github.com/calnode/calnode/internal/netutil"
 	"github.com/calnode/calnode/internal/webhook"
+	"github.com/calnode/calnode/internal/zoom"
 )
+
+// ErrGuestLinkPending means delivery hasn't started. The booking trigger wakes
+// the job on recovery. A one-minute fallback covers a link committed while the
+// job was running and also lets obsolete or expired invitations retire.
+var ErrGuestLinkPending = errors.New("guest meeting link is pending")
 
 // webhookDeliveryRetention is how long a finished webhook delivery is kept before the
 // purge sweeps it. Long enough to still be useful when someone investigates a failure
@@ -26,6 +33,7 @@ const webhookDeliveryRetention = 30 * 24 * time.Hour
 
 // Worker polls the jobs table and processes pending jobs (webhooks, reminders).
 type Worker struct {
+	sites      branding.Sites
 	db         *sql.DB
 	svc        *webhook.Service
 	mailer     mailer.Mailer
@@ -52,6 +60,9 @@ func WithHTTPClient(c *http.Client) func(*Worker) {
 func WithMailer(m mailer.Mailer) func(*Worker) {
 	return func(w *Worker) { w.mailer = m }
 }
+
+// WithGuestSites scopes reminder branding and links to the booked client.
+func WithGuestSites(sites branding.Sites) func(*Worker) { return func(w *Worker) { w.sites = sites } }
 
 // WithPublicURL sets the booker-facing base URL used to turn stored relative
 // branding asset paths into absolute URLs in outbound email. Callers pass the
@@ -217,10 +228,18 @@ func (w *Worker) Poll(ctx context.Context) {
 
 	for _, j := range jobs {
 		lockedUntil := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339)
-		res, err := w.db.ExecContext(ctx,
-			`UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_until = ?
-			 WHERE id = ? AND status = 'pending'`,
-			lockedUntil, j.id)
+		// Claim only the exact attempt we selected. A concurrent worker may
+		// already have scheduled a retry. A guest's newer revision must also
+		// wait until the in-flight delivery has recorded what was actually sent.
+		res, err := w.db.ExecContext(ctx, `
+      UPDATE jobs SET status='running',attempts=attempts+1,locked_until=?
+      WHERE id=? AND status='pending' AND attempts=? AND run_at<=?
+        AND (type<>'guest.invite' OR NOT EXISTS (
+          SELECT 1 FROM jobs running
+          WHERE running.status='running' AND running.type='guest.invite'
+            AND json_extract(iif(json_valid(running.payload),running.payload,'{}'),'$.attendee_id') =
+                json_extract(iif(json_valid(jobs.payload),jobs.payload,'{}'),'$.attendee_id')
+        ))`, lockedUntil, j.id, j.attempts, now)
 		if err != nil {
 			w.logger.Error("worker: claim job", "error", err, "job_id", j.id)
 			continue
@@ -231,22 +250,35 @@ func (w *Worker) Poll(ctx context.Context) {
 		j.attempts++
 
 		if err := w.processJob(ctx, j.typ, j.payload); err != nil {
+			if errors.Is(err, ErrGuestLinkPending) {
+				if _, uerr := w.db.ExecContext(ctx, `UPDATE jobs
+                    SET status='pending', attempts=attempts-1, run_at=?, locked_until=NULL, last_error=?
+                    WHERE id=? AND status='running' AND locked_until=?`,
+					time.Now().UTC().Add(time.Minute).Format(time.RFC3339), ErrGuestLinkPending.Error(), j.id, lockedUntil); uerr != nil {
+					w.logger.Error("worker: defer guest invitation", "error", uerr, "job_id", j.id)
+				}
+				continue
+			}
 			w.logger.Error("worker: process job", "error", err, "job_id", j.id, "type", j.typ)
 			finishedAt := time.Now().UTC().Format(time.RFC3339Nano)
 			if j.attempts >= j.maxAttempts {
-				if _, uerr := w.db.ExecContext(ctx,
-					`UPDATE jobs SET status = 'failed', last_error = ?, finished_at = ? WHERE id = ?`,
-					err.Error(), finishedAt, j.id); uerr != nil {
+				res, uerr := w.db.ExecContext(ctx,
+					`UPDATE jobs SET status = 'failed', last_error = ?, finished_at = ?, locked_until=NULL
+           WHERE id = ? AND status='running' AND locked_until=?`,
+					err.Error(), finishedAt, j.id, lockedUntil)
+				if uerr != nil {
 					w.logger.Error("worker: mark job failed", "error", uerr, "job_id", j.id)
+					continue
 				}
-				if j.typ == "webhook.deliver" {
+				if n, _ := res.RowsAffected(); n == 1 && j.typ == "webhook.deliver" {
 					w.markDeliveryFailed(ctx, j.payload)
 				}
 			} else {
 				runAt := time.Now().UTC().Add(backoff(j.attempts)).Format(time.RFC3339)
 				if _, uerr := w.db.ExecContext(ctx,
-					`UPDATE jobs SET status = 'pending', last_error = ?, run_at = ? WHERE id = ?`,
-					err.Error(), runAt, j.id); uerr != nil {
+					`UPDATE jobs SET status = 'pending', last_error = ?, run_at = ?,locked_until=NULL
+            WHERE id = ? AND status='running' AND locked_until=?`,
+					err.Error(), runAt, j.id, lockedUntil); uerr != nil {
 					w.logger.Error("worker: requeue job", "error", uerr, "job_id", j.id)
 				}
 			}
@@ -255,8 +287,8 @@ func (w *Worker) Poll(ctx context.Context) {
 			// may have reset this row to pending and another pass may already own
 			// the retry — a stale completion must not overwrite that state.
 			res, uerr := w.db.ExecContext(ctx,
-				`UPDATE jobs SET status = 'done', finished_at = ? WHERE id = ? AND status = 'running'`,
-				time.Now().UTC().Format(time.RFC3339Nano), j.id)
+				`UPDATE jobs SET status = 'done', finished_at = ?,locked_until=NULL WHERE id = ? AND status = 'running' AND locked_until=?`,
+				time.Now().UTC().Format(time.RFC3339Nano), j.id, lockedUntil)
 			if uerr != nil {
 				w.logger.Error("worker: mark job done", "error", uerr, "job_id", j.id)
 			} else if n, _ := res.RowsAffected(); n == 0 {
@@ -305,14 +337,14 @@ func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	var locVal, msgReminder, subjReminder sql.NullString
 	var notifyReminder int
 	err := w.db.QueryRowContext(ctx, `
-		SELECT b.status, b.start_at, b.end_at, b.location_value,
+		SELECT b.event_type_id,b.status, b.start_at, b.end_at, COALESCE(NULLIF(b.location_type, ''), et.location_type), b.location_value,
 		       et.name, et.slug, et.msg_reminder, et.subj_reminder,
 		       u.name, u.email, COALESCE(u.notify_reminder, 1)
 		FROM bookings b
 		JOIN event_types et ON et.id = b.event_type_id
 		JOIN users u ON u.id = b.host_id
 		WHERE b.id = ?`, p.BookingID).
-		Scan(&status, &startAt, &endAt, &locVal,
+		Scan(&d.EventTypeID, &status, &startAt, &endAt, &d.LocationType, &locVal,
 			&d.EventTypeName, &d.EventTypeSlug, &msgReminder, &subjReminder,
 			&d.HostName, &d.HostEmail, &notifyReminder)
 	if err == sql.ErrNoRows {
@@ -341,7 +373,7 @@ func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 		return fmt.Errorf("worker: reminder: parse end_at %q: %w", endAt, parseErr)
 	}
 	if locVal.Valid {
-		d.LocationValue = locVal.String
+		d.LocationValue = zoom.GuestLocation(d.LocationType, locVal.String)
 	}
 	if msgReminder.Valid {
 		d.CustomNote = msgReminder.String
@@ -369,7 +401,11 @@ func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	// skipped the relative→absolute URL step and never loaded the banner, so mail
 	// clients rendered a broken <img src="/branding/logo?..."> (#167). The shared
 	// branding package is now the only place that does this.
-	branding.Load(ctx, w.db).ApplyTo(&d, w.publicURL)
+	if site := w.sites.ByEvent[d.EventTypeID]; site != nil {
+		site.Settings().ApplyTo(&d, site.Origin)
+	} else {
+		branding.Load(ctx, w.db).ApplyTo(&d, w.publicURL)
+	}
 
 	if err := mailer.SendReminder(ctx, w.mailer, d); err != nil {
 		return fmt.Errorf("worker: reminder: send: %w", err)

@@ -81,13 +81,13 @@ func (c *Client) freeBusyForConn(ctx context.Context, conn fbConn, from, to time
 	var out []slots.Interval
 	for _, id := range conn.calIDs {
 		cal, ok := fbr.Calendars[id]
-		if !ok || len(cal.Errors) > 0 {
+		if !ok || cal.Busy == nil || len(cal.Errors) > 0 {
 			return nil, fmt.Errorf("gcal: calendar busy status unavailable")
 		}
 		for _, b := range cal.Busy {
 			s, err1 := time.Parse(time.RFC3339, b.Start)
 			e, err2 := time.Parse(time.RFC3339, b.End)
-			if err1 != nil || err2 != nil {
+			if err1 != nil || err2 != nil || !e.After(s) {
 				return nil, fmt.Errorf("gcal: invalid busy interval")
 			}
 			out = append(out, slots.Interval{Start: s, End: e})

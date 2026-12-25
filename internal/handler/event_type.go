@@ -21,7 +21,17 @@ const (
 	defaultMsgReminder     = "Please reach out if you need to make any last-minute changes."
 )
 
+type teamPageOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Slug string `json:"slug"`
+}
+
 type eventTypeJSON struct {
+	BookingURL  string           `json:"booking_url"`
+	TeamID      *string          `json:"team_id"`
+	TeamOptions []teamPageOption `json:"team_options,omitempty"`
+
 	AllowPhoneCall      bool    `json:"allow_phone_call"`
 	ID                  string  `json:"id"`
 	Slug                string  `json:"slug"`
@@ -38,6 +48,7 @@ type eventTypeJSON struct {
 	BufferAfterMinutes  int     `json:"buffer_after_minutes"`
 	MinNoticeMinutes    int     `json:"min_notice_minutes"`
 	MaxFutureDays       int     `json:"max_future_days"`
+	MaxGuests           int     `json:"max_guests"`
 	MaxActiveBookings   int     `json:"max_active_bookings"`
 	IsActive            bool    `json:"is_active"`
 	// ShowTakenSlots renders already-booked times greyed out on the booking page
@@ -116,11 +127,11 @@ func scanEventTypeRow(s rowScanner, trailing ...any) (*eventTypeJSON, error) {
 		&et.LocationType, &locVal, &et.AllowPhoneCall,
 		&et.RoutingMode, &et.RRStrategy,
 		&et.BufferBeforeMinutes, &et.BufferAfterMinutes,
-		&et.MinNoticeMinutes, &et.MaxFutureDays, &et.MaxActiveBookings,
+		&et.MinNoticeMinutes, &et.MaxFutureDays, &et.MaxActiveBookings, &et.MaxGuests,
 		&isActive, &isPublic, &showTaken, &et.CreatedAt,
 		&msgConf, &msgCancel, &msgResched, &msgRemind, &msgGreeting,
 		&subjConf, &subjCancel, &subjResched, &subjRemind,
-		&et.PriceCents, &et.Currency, &et.InviteDelivery, &et.DisplayOrder,
+		&et.PriceCents, &et.Currency, &et.InviteDelivery, &et.DisplayOrder, &et.TeamID,
 	}
 	dests = append(dests, trailing...)
 	err := s.Scan(dests...)
@@ -175,11 +186,11 @@ const etColumns = `id, slug, name, description,
 	location_type, location_value, allow_phone_call,
 	routing_mode, rr_strategy,
 	buffer_before_minutes, buffer_after_minutes,
-	min_notice_minutes, max_future_days, max_active_bookings,
+	min_notice_minutes, max_future_days, max_active_bookings, max_guests,
 	is_active, is_public, show_taken_slots, created_at,
 	msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, msg_greeting,
 	subj_confirmation, subj_cancellation, subj_reschedule, subj_reminder,
-	price_cents, currency, invite_delivery, display_order`
+	price_cents, currency, invite_delivery, display_order, team_id`
 
 // selectETCols fetches a single event type without the caller-relative columns.
 const selectETCols = "SELECT " + etColumns + " FROM event_types"
@@ -231,6 +242,45 @@ func (et *eventTypeJSON) setOwnership(user AuthUser, ownerID string) {
 	et.OwnerID = ownerID
 	et.Owned = ownerID == user.ID
 	et.CanEdit = canManageEventType(user, ownerID)
+	if !et.CanEdit {
+		et.TeamID = nil
+	}
+}
+
+// A team page is a directory assignment, not a transfer of ownership. The
+// owner and every host (including optional hosts on a collective event)
+// must still be active members. Use the same rule for choices, writes and
+// rendering so a roster change revokes publication without rewriting events.
+// The caller supplies aliases et (event_types) and t (teams).
+const eligibleTeamPage = `
+	EXISTS (SELECT 1 FROM event_type_hosts h WHERE h.event_type_id = et.id AND h.role IN ('required','rotation'))
+	AND NOT EXISTS (
+		SELECT et.user_id
+		UNION SELECT h.user_id FROM event_type_hosts h WHERE h.event_type_id = et.id
+		EXCEPT SELECT tm.user_id FROM team_members tm JOIN users u ON u.id = tm.user_id
+		       WHERE tm.team_id = t.id AND u.archived_at IS NULL AND u.id NOT IN ` + ravenServiceUserIDs + `
+	)`
+
+const canAssignTeam = `EXISTS (SELECT 1 FROM teams t WHERE t.id = ? AND ` + eligibleTeamPage + `)`
+const eligibleAssignedTeam = `EXISTS (SELECT 1 FROM teams t WHERE t.id = et.team_id AND ` + eligibleTeamPage + `)`
+const invalidTeamPage = "Choose a team that includes the event owner and all hosts as active members."
+
+func (h *Handler) loadTeamOptions(ctx context.Context, et *eventTypeJSON) error {
+	rows, err := h.db.QueryContext(ctx, `
+		SELECT t.id, t.name, t.slug FROM teams t JOIN event_types et ON et.id = ?
+		WHERE et.user_id = ? AND `+eligibleTeamPage+` ORDER BY t.name, t.slug`, et.ID, et.OwnerID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var choice teamPageOption
+		if err := rows.Scan(&choice.ID, &choice.Name, &choice.Slug); err != nil {
+			return err
+		}
+		et.TeamOptions = append(et.TeamOptions, choice)
+	}
+	return rows.Err()
 }
 
 // boolArg binds a Go bool as SQLite's 0/1 for the `? = 1` switches above.
@@ -282,6 +332,9 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 
 	var req struct {
+		TeamID              string  `json:"team_id"`
+		IsPublic            *bool   `json:"is_public"`
+		IsActive            *bool   `json:"is_active"`
 		Slug                string  `json:"slug"`
 		Name                string  `json:"name"`
 		DisplayOrder        int     `json:"display_order"`
@@ -296,6 +349,7 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		BufferAfterMinutes  *int    `json:"buffer_after_minutes"`
 		MinNoticeMinutes    *int    `json:"min_notice_minutes"`
 		MaxFutureDays       *int    `json:"max_future_days"`
+		MaxGuests           *int    `json:"max_guests"`
 		MaxActiveBookings   *int    `json:"max_active_bookings"`
 		AllowPhoneCall      *bool   `json:"allow_phone_call"`
 		ShowTakenSlots      *bool   `json:"show_taken_slots"`
@@ -400,6 +454,14 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		inviteDelivery = mode
 	}
 
+	maxGuests := 0
+	if req.MaxGuests != nil {
+		maxGuests = *req.MaxGuests
+	}
+	if maxGuests < 0 || maxGuests > 10 || maxGuests > 0 && inviteDelivery != booking.InviteByCalnode {
+		h.writeError(w, 400, "Choose 0 to 10 guests. Extra guests require Calnode email invitations.")
+		return
+	}
 	id := uid.New()
 	tx, err := h.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -414,13 +476,14 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		  (id, user_id, slug, name, description, duration_minutes,
 		   slot_interval_minutes, location_type, location_value, allow_phone_call,
 		   routing_mode, rr_strategy, buffer_before_minutes, buffer_after_minutes,
-		   min_notice_minutes, max_future_days, max_active_bookings, show_taken_slots, invite_delivery,
-		   msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, display_order)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		   min_notice_minutes, max_future_days, max_active_bookings, max_guests, show_taken_slots, invite_delivery,
+		   msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, display_order, is_public, is_active)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, user.ID, req.Slug, req.Name, req.Description,
 		req.DurationMinutes, slotInterval, locType, req.LocationValue, req.AllowPhoneCall != nil && *req.AllowPhoneCall,
-		routingMode, strategy, bufBefore, bufAfter, minNotice, maxFuture, maxActive, showTaken, inviteDelivery,
-		defaultMsgConfirmation, defaultMsgCancellation, defaultMsgReschedule, defaultMsgReminder, req.DisplayOrder)
+		routingMode, strategy, bufBefore, bufAfter, minNotice, maxFuture, maxActive, maxGuests, showTaken, inviteDelivery,
+		defaultMsgConfirmation, defaultMsgCancellation, defaultMsgReschedule, defaultMsgReminder, req.DisplayOrder,
+		boolArg(req.IsPublic == nil || *req.IsPublic), boolArg(req.IsActive == nil || *req.IsActive))
 	if err != nil {
 		if db.IsUniqueViolation(err) {
 			h.writeError(w, http.StatusConflict, "slug already in use")
@@ -448,6 +511,21 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.TeamID != "" {
+		res, err := tx.ExecContext(r.Context(),
+			`UPDATE event_types AS et SET team_id = ? WHERE et.id = ? AND `+canAssignTeam,
+			req.TeamID, id, req.TeamID)
+		if err != nil {
+			h.logger.ErrorContext(r.Context(), "create event type: assign team", "error", err)
+			h.writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			h.writeError(w, http.StatusBadRequest, invalidTeamPage)
+			return
+		}
+	}
+
 	if err = tx.Commit(); err != nil {
 		h.logger.ErrorContext(r.Context(), "create event type: commit", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -462,6 +540,7 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	et.setOwnership(user, user.ID) // the creator owns it
+	h.setBookingURL(et)
 	h.writeJSON(w, http.StatusCreated, et)
 }
 
@@ -491,6 +570,7 @@ func (h *Handler) ListEventTypes(w http.ResponseWriter, r *http.Request) {
 			h.writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		h.setBookingURL(et)
 		items = append(items, *et)
 	}
 	if err := rows.Err(); err != nil {
@@ -517,12 +597,20 @@ func (h *Handler) GetEventType(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
 	}
+	if et.CanEdit {
+		if err := h.loadTeamOptions(r.Context(), et); err != nil {
+			h.logger.ErrorContext(r.Context(), "get event type: load teams", "error", err)
+			h.writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
 	et.InviteSenderReady = h.inviteSenderReady(r.Context())
 	if err := h.loadReminders(r.Context(), et.ID, et); err != nil {
 		h.logger.ErrorContext(r.Context(), "get event type: load reminders", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	h.setBookingURL(et)
 	h.writeJSON(w, http.StatusOK, et)
 }
 
@@ -533,6 +621,8 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 
 	var req struct {
+		TeamID json.RawMessage `json:"team_id"`
+
 		Slug                *string `json:"slug"`
 		Name                *string `json:"name"`
 		DisplayOrder        *int    `json:"display_order"`
@@ -547,6 +637,7 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		BufferAfterMinutes  *int    `json:"buffer_after_minutes"`
 		MinNoticeMinutes    *int    `json:"min_notice_minutes"`
 		MaxFutureDays       *int    `json:"max_future_days"`
+		MaxGuests           *int    `json:"max_guests"`
 		MaxActiveBookings   *int    `json:"max_active_bookings"`
 		IsActive            *bool   `json:"is_active"`
 		IsPublic            *bool   `json:"is_public"`
@@ -792,10 +883,11 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 	// Look up the event type ID, owner + current location (needed for reminder upsert,
 	// to verify the caller may edit it, and to validate the effective online-meeting
 	// location below).
+	var curPrice, curGuests int
 	var etID, ownerID, curLocType, curLocVal, curInviteDelivery string
 	err := h.db.QueryRowContext(r.Context(),
-		`SELECT id, user_id, location_type, COALESCE(location_value, ''), invite_delivery FROM event_types WHERE slug = ?`, slug).
-		Scan(&etID, &ownerID, &curLocType, &curLocVal, &curInviteDelivery)
+		`SELECT id, user_id, location_type, COALESCE(location_value, ''), invite_delivery, price_cents,max_guests FROM event_types WHERE slug = ?`, slug).
+		Scan(&etID, &ownerID, &curLocType, &curLocVal, &curInviteDelivery, &curPrice, &curGuests)
 	if err == sql.ErrNoRows || (err == nil && !canManageEventType(user, ownerID)) {
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
@@ -855,6 +947,22 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		set("invite_delivery", newInviteDelivery)
 	}
 
+	guests, price, delivery := curGuests, curPrice, curInviteDelivery
+	if req.MaxGuests != nil {
+		guests = *req.MaxGuests
+		set("max_guests", guests)
+	}
+	if req.PriceCents != nil {
+		price = *req.PriceCents
+	}
+	if newInviteDelivery != "" {
+		delivery = newInviteDelivery
+	}
+	if guests < 0 || guests > 10 || guests > 0 && (delivery != booking.InviteByCalnode || price > 0 || (guests > curGuests && !h.inviteSenderReady(r.Context()))) {
+		h.writeError(w, 400, "Choose 0 to 10 guests. Extra guests require a free event and a configured Calnode email sender.")
+		return
+	}
+
 	// The slug is the public booking URL, so renaming one that is already in circulation
 	// breaks every link to it: an invitation in somebody's inbox, a page embedding the
 	// widget, a QR code on a card. It is allowed only while the event type has no
@@ -892,13 +1000,34 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Omission preserves the assignment. Explicit null or "" clears it.
+	var teamID string
+	if req.TeamID != nil {
+		if err := json.Unmarshal(req.TeamID, &teamID); err != nil {
+			h.writeError(w, http.StatusBadRequest, "team_id must be a string or null")
+			return
+		}
+		set("team_id", nullableString(teamID))
+	}
+
 	// Apply the event_types UPDATE if there are scalar fields to change.
 	if len(setClauses) > 0 {
-		args = append(args, etID)
+		where := " WHERE et.id = ? AND et.user_id = ?"
+		args = append(args, etID, ownerID)
+		if teamID != "" {
+			// Check membership in the write itself. Replaying a legacy assignment
+			// must not block other settings. Ineligible events stay off the page.
+			where += " AND (et.team_id = ? OR " + canAssignTeam + ")"
+			args = append(args, teamID, teamID)
+		}
 		res, err := h.db.ExecContext(r.Context(),
-			"UPDATE event_types SET "+strings.Join(setClauses, ", ")+" WHERE id = ?", // #nosec G202 -- setClauses is built by set()/the literal col list above; every column name is a hardcoded string, every value is bound via args...
+			"UPDATE event_types AS et SET "+strings.Join(setClauses, ", ")+where, // #nosec G202 -- setClauses is built by set()/the literal col list above; every column name is a hardcoded string, every value is bound via args...
 			args...)
 		if err != nil {
+			if strings.Contains(err.Error(), "raven_fixed_page") {
+				h.writeError(w, http.StatusConflict, "This Raven calendar has a fixed host, duration, URL and free booking policy. Duplicate it to change these settings.")
+				return
+			}
 			if db.IsUniqueViolation(err) {
 				h.writeError(w, http.StatusConflict, "slug already in use")
 				return
@@ -913,6 +1042,10 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
+			if teamID != "" {
+				h.writeError(w, http.StatusBadRequest, invalidTeamPage)
+				return
+			}
 			h.writeError(w, http.StatusNotFound, "event type not found")
 			return
 		}
@@ -943,6 +1076,7 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 	}
 	et.setOwnership(user, ownerID)
 	h.logForeignEventTypeChange(r.Context(), "update", etID, ownerID, user)
+	h.setBookingURL(et)
 	h.writeJSON(w, http.StatusOK, et)
 }
 

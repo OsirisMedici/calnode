@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
+	"strconv"
 	"strings"
 )
 
@@ -21,6 +22,7 @@ var ErrNoReply = errors.New("itip: no calendar REPLY in message")
 // ICSReply is the part of an iTIP REPLY (RFC 5546 §3.2.3) that says who answered what.
 type ICSReply struct {
 	UID       string
+	Sequence  *int // nil if the client omitted SEQUENCE
 	Attendees []ICSReplyAttendee
 }
 
@@ -123,9 +125,10 @@ func decodeTransfer(enc string, r io.Reader) io.Reader {
 // object is not a REPLY (an echoed REQUEST, a CANCEL) or has no VEVENT UID.
 func parseReplyCalendar(data []byte) (ICSReply, bool) {
 	var (
-		reply   ICSReply
-		isReply bool
-		inEvent bool
+		reply     ICSReply
+		isReply   bool
+		inEvent   bool
+		seenEvent bool
 	)
 	for _, line := range unfoldICS(data) {
 		name, params, value := splitICSLine(line)
@@ -133,11 +136,22 @@ func parseReplyCalendar(data []byte) (ICSReply, bool) {
 		case name == "METHOD":
 			isReply = strings.EqualFold(value, "REPLY")
 		case name == "BEGIN" && strings.EqualFold(value, "VEVENT"):
+			// Never combine one event's UID with a different event's reply.
+			if seenEvent {
+				return ICSReply{}, false
+			}
+			seenEvent = true
 			inEvent = true
 		case name == "END" && strings.EqualFold(value, "VEVENT"):
 			inEvent = false
 		case inEvent && name == "UID" && reply.UID == "":
 			reply.UID = value
+		case inEvent && name == "SEQUENCE":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 || reply.Sequence != nil {
+				return ICSReply{}, false
+			}
+			reply.Sequence = &n
 		case inEvent && name == "ATTENDEE":
 			addr := value
 			if len(addr) > 7 && strings.EqualFold(addr[:7], "mailto:") {

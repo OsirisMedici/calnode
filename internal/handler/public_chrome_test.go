@@ -8,10 +8,8 @@ import (
 	"github.com/calnode/calnode/internal/i18n"
 )
 
-// TestConsentChromeSharedAcrossSurfaces renders the book and manage templates from
-// the same shared chrome partials and asserts both gate analytics + the cookie banner
-// on a configured GTM/GA4 id, and surface the legal footer links. This is the guard
-// against the two public surfaces drifting apart (the reason the chrome was shared).
+// The public booking form may opt in to consent-gated analytics. A private
+// receipt only shares the legal footer, language picker and calendar.
 func TestConsentChromeSharedAcrossSurfaces(t *testing.T) {
 	surfaces := []struct {
 		name   string
@@ -29,7 +27,7 @@ func TestConsentChromeSharedAcrossSurfaces(t *testing.T) {
 		{"manage", func(t *testing.T, gtm, privacy, terms string) string {
 			var b bytes.Buffer
 			if err := manageTmpl.Execute(&b, managePageData{
-				GTMContainerID: gtm, PrivacyURL: privacy, TermsURL: terms, T: i18n.Default().T,
+				PrivacyURL: privacy, TermsURL: terms, T: i18n.Default().T,
 			}); err != nil {
 				t.Fatalf("manage render: %v", err)
 			}
@@ -41,6 +39,19 @@ func TestConsentChromeSharedAcrossSurfaces(t *testing.T) {
 		s := s
 		t.Run(s.name+"/tracking_on", func(t *testing.T) {
 			out := s.render(t, "GTM-TEST123", "https://example.com/privacy", "https://example.com/terms")
+			if s.name == "manage" {
+				for _, marker := range []string{"__CALNODE_TRACK", "calnodePush", "GTM-TEST123", "Cookie settings", "cookie-banner"} {
+					if strings.Contains(out, marker) {
+						t.Errorf("private receipt rendered %q", marker)
+					}
+				}
+				for _, link := range []string{"https://example.com/privacy", "https://example.com/terms"} {
+					if !strings.Contains(out, link) {
+						t.Errorf("missing legal link %q", link)
+					}
+				}
+				return
+			}
 			for _, want := range []string{
 				`id="cookie-banner"`,           // consent banner present
 				"__CALNODE_TRACK",              // tracking loader present
@@ -134,8 +145,14 @@ func TestDemoChromeSharedAcrossSurfaces(t *testing.T) {
 
 		t.Run(s.name+"/demo_off", func(t *testing.T) {
 			out := s.render(t, false)
+			if s.name == "manage" {
+				if !strings.Contains(out, `name="robots" content="noindex,nofollow,nosnippet"`) {
+					t.Fatal("private manage page must always be excluded from indexing")
+				}
+			} else if strings.Contains(out, `name="robots"`) {
+				t.Fatal("non-demo public page should remain indexable")
+			}
 			for _, notWant := range []string{
-				`name="robots"`,
 				`class="demo-banner"`,
 			} {
 				if strings.Contains(out, notWant) {

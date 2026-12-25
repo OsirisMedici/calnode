@@ -460,6 +460,7 @@
 			},
 			"reassignTo": "Réassigner à…",
 			"reassign": "Réassigner",
+			"cohost": "Coorganisateur",
 			"cancelMeeting": "Annuler la réunion",
 			"noTargets": "Aucun autre membre actif à qui réassigner — les réunions ne peuvent qu'être annulées.",
 			"cancelAll": "Annuler toutes les restantes",
@@ -1576,6 +1577,7 @@
 	"eventTypeEditor": {
 		"headTitle": "{name} — Type de rendez-vous — Calnode",
 		"back": "Types de rendez-vous",
+		"unavailableLink": "Ce lien de réservation est indisponible. Vérifiez le slug de l’événement et les paramètres du site public.",
 		"previewTooltip": "Aperçu de la page de réservation",
 		"tabs": {
 			"general": "Général",
@@ -1613,6 +1615,10 @@
 		"general": {
 			"section": "Général",
 			"name": "Nom",
+			"teamPage": "Page d’équipe",
+			"teamPageNone": "Aucune page d’équipe",
+			"teamPageUnavailable": "Équipe non admissible",
+			"teamPageHint": "Seuls les événements actifs et publics apparaissent. Le propriétaire et tous les hôtes doivent être des membres actifs de l’équipe.",
 			"directoryOrder": "Ordre dans l'annuaire",
 			"directoryOrderHint": "Classe cet événement uniquement sur les pages publiques de personne et d'équipe — pas sur la liste d'administration ni sur la page de réservation. Les numéros plus bas viennent en premier ; à numéro égal, le tri se fait par nom.",
 			"bookingLink": "Lien de réservation",
@@ -1726,6 +1732,9 @@
 			"minNoticeHint": "ex. 60 = les réservations doivent être à 1 h ou plus dans le futur",
 			"bookingWindow": "Fenêtre de réservation (jours)",
 			"bookingWindowHint": "Jusqu'à quelle échéance on peut réserver. 0 = illimité",
+			"maxGuests": "Invités supplémentaires par réservation",
+			"maxGuestsHint": "Autorisez jusqu’à dix adresses supplémentaires. Mettez 0 pour désactiver.",
+			"maxGuestsDisabled": "Disponible pour les événements gratuits quand Calnode envoie les invitations.",
 			"maxActive": "Réservations actives max par personne",
 			"maxActiveHint": "Réservations à venir qu'un participant (par e-mail) peut détenir. 0 = illimité"
 		},
@@ -1821,6 +1830,7 @@
 			"name": "Le nom est obligatoire.",
 			"duration": "La durée doit être d'au moins 5 minutes.",
 			"slotInterval": "L'intervalle des créneaux doit être d'au moins 1 minute.",
+			"maxGuests": "Indiquez un nombre entier de 0 à 10 pour les invités supplémentaires.",
 			"maxActive": "Le nombre maximal de réservations actives ne peut pas être négatif (0 = illimité).",
 			"rotation": "Ajoutez au moins une personne à la rotation",
 			"collective": "Ajoutez au moins un hôte obligatoire (quelqu'un qui participe toujours)"

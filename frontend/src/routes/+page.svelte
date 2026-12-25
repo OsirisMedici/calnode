@@ -9,16 +9,14 @@
 	let calendarConfigured = $state(true);
 	let hasAvailability = $state(false);
 	let hasEventType = $state(false);
-	let eventLinks = $state<{ slug: string; name: string }[]>([]);
-	let myHandle = $state('');
-	let origin = $state('');
+	let eventLinks = $state<EventType[]>([]);
+	let profileLinks = $state<string[]>([]);
 	let loading = $state(true);
 	let copiedSlug = $state<string | null>(null);
 	let copyFailed = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 	onMount(async () => {
-		origin = window.location.origin;
 		try {
 			const [cal, rules, events, me] = await Promise.all([
 				api.get<CalendarStatus>('/v1/calendar/status').catch(() => ({ connected: false, configured: false })),
@@ -26,7 +24,7 @@
 				api.get<{ items: EventType[] }>('/v1/event-types').catch(() => ({ items: [] })),
 				api.get<User>('/v1/users/me').catch(() => null)
 			]);
-			myHandle = me?.handle ?? '';
+			profileLinks = me?.directory_urls ?? [];
 			calendarConfigured = cal.configured !== false;
 			calendarConnected = cal.connected;
 			hasAvailability = (rules.items?.length ?? 0) > 0;
@@ -36,8 +34,7 @@
 			// offered, so advertising it here reads as live and invites bookings the
 			// host has switched off.
 			eventLinks = (events.items ?? [])
-				.filter((e) => e.slug && e.is_active && !e.archived)
-				.map((e) => ({ slug: e.slug, name: e.name }));
+				.filter((e) => e.booking_url && e.is_active && !e.archived);
 		} finally {
 			loading = false;
 		}
@@ -53,7 +50,7 @@
 	// pointing at a dead-end connect flow otherwise.
 	const calendarRequired = $derived(calendarConfigured && !$authStatus.demo_mode);
 	const allDone = $derived((!calendarRequired || calendarDone) && hasAvailability && hasEventType);
-	const bookingUrl = (slug: string) => (slug && origin ? `${origin}/book/${slug}` : '');
+
 
 	async function copyText(text: string, key: string) {
 		if (!text) return;
@@ -69,9 +66,6 @@
 		copyTimer = setTimeout(() => { copiedSlug = null; copyFailed = false; }, 2000);
 	}
 
-	function copyLink(slug: string) {
-		return copyText(bookingUrl(slug), slug);
-	}
 </script>
 
 <svelte:head><title>{$t('dashboard.headTitle')}</title></svelte:head>
@@ -88,15 +82,15 @@
 			<p class="text-sm font-medium mb-2">{$t('dashboard.bookingLinkSingular')}</p>
 			<div class="flex items-center gap-2">
 				<a
-					href={bookingUrl(eventLinks[0].slug)}
+					href={eventLinks[0].booking_url}
 					target="_blank"
 					rel="noopener noreferrer"
 					class="truncate text-sm text-primary hover:underline font-mono"
 				>
-					{bookingUrl(eventLinks[0].slug)}
+					{eventLinks[0].booking_url}
 				</a>
 				<button
-					onclick={() => copyLink(eventLinks[0].slug)}
+					onclick={() => copyText(eventLinks[0].booking_url, eventLinks[0].slug)}
 					class="shrink-0 rounded px-2 py-0.5 text-xs border bg-background hover:bg-muted transition-colors
 						{copyFailed ? 'border-destructive text-destructive' : ''}"
 				>
@@ -112,15 +106,15 @@
 					<div class="flex items-center gap-2">
 						<span class="shrink-0 truncate text-sm text-muted-foreground">{e.name}</span>
 						<a
-							href={bookingUrl(e.slug)}
+							href={e.booking_url}
 							target="_blank"
 							rel="noopener noreferrer"
 							class="truncate text-sm text-primary hover:underline font-mono"
 						>
-							{bookingUrl(e.slug)}
+							{e.booking_url}
 						</a>
 						<button
-							onclick={() => copyLink(e.slug)}
+							onclick={() => copyText(e.booking_url, e.slug)}
 							class="shrink-0 rounded px-2 py-0.5 text-xs border bg-background hover:bg-muted transition-colors
 								{copyFailed ? 'border-destructive text-destructive' : ''}"
 						>
@@ -131,28 +125,28 @@
 			</div>
 		</div>
 	{/if}
-	{#if myHandle && origin}
+	{#each profileLinks as link (link)}
 		<div class="rounded-lg border bg-card px-5 py-4">
 			<p class="text-sm font-medium mb-2">{$t('dashboard.profilePage')}</p>
 			<div class="flex items-center gap-2">
 				<a
-					href={`${origin}/u/${myHandle}`}
+					href={link}
 					target="_blank"
 					rel="noopener noreferrer"
 					class="truncate text-sm text-primary hover:underline font-mono"
 				>
-					{origin}/u/{myHandle}
+					{link}
 				</a>
 				<button
-					onclick={() => copyText(`${origin}/u/${myHandle}`, `u/${myHandle}`)}
+					onclick={() => copyText(link, link)}
 					class="shrink-0 rounded px-2 py-0.5 text-xs border bg-background hover:bg-muted transition-colors
 						{copyFailed ? 'border-destructive text-destructive' : ''}"
 				>
-					{copiedSlug === `u/${myHandle}` ? $t('common.copied') : copyFailed ? $t('common.failed') : $t('common.copy')}
+					{copiedSlug === link ? $t('common.copied') : copyFailed ? $t('common.failed') : $t('common.copy')}
 				</button>
 			</div>
 		</div>
-	{/if}
+	{/each}
 {:else}
 	<div class="mb-8">
 		<h1 class="text-2xl font-semibold tracking-tight">{$t('dashboard.gettingStarted.title')}</h1>
@@ -259,15 +253,15 @@
 				{#if hasEventType && eventLinks.length > 0}
 					<div class="mt-2 flex items-center gap-2">
 						<a
-							href={bookingUrl(eventLinks[0].slug)}
+							href={eventLinks[0].booking_url}
 							target="_blank"
 							rel="noopener noreferrer"
 							class="truncate text-xs text-primary hover:underline font-mono"
 						>
-							{bookingUrl(eventLinks[0].slug)}
+							{eventLinks[0].booking_url}
 						</a>
 						<button
-							onclick={() => copyLink(eventLinks[0].slug)}
+							onclick={() => copyText(eventLinks[0].booking_url, eventLinks[0].slug)}
 							class="shrink-0 rounded px-2 py-0.5 text-xs border bg-background hover:bg-muted transition-colors
 								{copyFailed ? 'border-destructive text-destructive' : ''}"
 						>

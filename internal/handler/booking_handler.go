@@ -122,20 +122,13 @@ func validMeetingLink(locType, v string) bool {
 	}
 }
 
-// validVideoURL validates a manual video-meeting URL: any https URL for the generic
-// "link"/"custom_video" types, restricted to the Zoom host family for "zoom" so an
-// obviously-wrong link (e.g. a Google Meet URL) pasted into the Zoom field is caught.
+// Even a generic video field must not forward a Zoom host's start link.
 func validVideoURL(locType, v string) bool {
 	u, err := url.Parse(strings.TrimSpace(v))
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return false
 	}
-	if locType == "zoom" {
-		host := strings.ToLower(u.Host)
-		return host == "zoom.us" || strings.HasSuffix(host, ".zoom.us") ||
-			host == "zoomgov.com" || strings.HasSuffix(host, ".zoomgov.com")
-	}
-	return true
+	return zoom.GuestLocation(locType, v) != ""
 }
 
 // validPhone is a lenient phone-number check: at least 6 digits, and only
@@ -300,6 +293,18 @@ var errSlotUnavailable = errors.New("this slot is no longer available")
 // relying on hardcoded fixture dates staying in the future forever.
 var bookingNow = func() time.Time { return time.Now() }
 
+// Match computeEventSlots' first gating host before removing unavailable
+// candidates. A rotation must stay on one clock even if a different host wins.
+func (h *Handler) publicSlotOnGrid(ctx context.Context, et *bookableEventType, hosts []EventHost, start time.Time) bool {
+	for _, host := range hosts {
+		if host.Role == "required" || (host.Role == "rotation" && et.RoutingMode == "round_robin") {
+			loc, err := h.hostLocation(ctx, host.UserID)
+			return err == nil && slots.OnGrid(start, time.Duration(et.SlotIntervalMinutes)*time.Minute, loc)
+		}
+	}
+	return false
+}
+
 // validateBookingTime enforces, at creation time, the deterministic rules the public
 // /slots listing already enforces when deciding what to offer (min_notice_minutes,
 // max_future_days, and each host's weekly availability/overrides) — computeSlots and
@@ -416,7 +421,7 @@ func (h *Handler) validateRescheduleTime(ctx context.Context, bookingID, eventTy
 	}
 	// The picker may have been open while a connected calendar changed.
 	// A move keeps all its seats, including the original rotation pick.
-	_, _, err = h.calendarFreeHosts(ctx, &et, hostIDs, nil, nil, newStart.UTC(), newEnd.UTC())
+	_, _, err = h.calendarFreeHostsExcept(ctx, &et, hostIDs, nil, nil, newStart.UTC(), newEnd.UTC(), bookingID)
 	return err
 }
 
@@ -547,6 +552,13 @@ func (h *Handler) loadBookableEventType(ctx context.Context, slug string) (*book
 	if err != nil || isActive == 0 || isPublic == 0 {
 		return nil, errEventTypeNotFound
 	}
+	if id, pinned := ctx.Value(assistantEventKey{}).(string); pinned && et.ID != id {
+		return nil, errEventTypeNotFound
+	}
+	// Manual links saved before guest URL validation may include host controls.
+	if et.LocationValue != nil && strings.TrimSpace(*et.LocationValue) != "" && zoom.GuestLocation(et.LocationType, *et.LocationValue) == "" {
+		return nil, errEventTypeNotFound
+	}
 	// Older rows predate the timing checks in the event editor. Do not
 	// offer them if converting the interval or notice would overflow.
 	if !validTimingPolicy(&et.MaxFutureDays, &et.BufferBeforeMinutes, &et.BufferAfterMinutes, &et.MinNoticeMinutes, &et.DurationMinutes, &et.SlotIntervalMinutes) || et.DurationMinutes == 0 || et.SlotIntervalMinutes == 0 {
@@ -607,6 +619,9 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 	if len(candidates) == 0 {
 		return nil, errNoHostAvailable
 	}
+	if !h.publicSlotOnGrid(ctx, et, hosts, startAt) {
+		return nil, errSlotUnavailable
+	}
 	if err := h.validateBookingTime(ctx, et, et.RoutingMode, candidates, required, startAt.UTC(), endAt); err != nil {
 		return nil, err
 	}
@@ -654,8 +669,9 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 }
 
 type attendeeJSON struct {
-	Name  string `json:"name"`
-	Email string `json:"email"`
+	RSVPStatus string `json:"rsvp_status,omitempty"`
+	Name       string `json:"name"`
+	Email      string `json:"email"`
 }
 
 type bookingJSON struct {
@@ -785,12 +801,14 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 	}
 
 	var req struct {
-		EventTypeSlug string `json:"event_type_slug"`
-		StartAt       string `json:"start_at"`
-		Name          string `json:"name"`
-		Email         string `json:"email"`
-		Phone         string `json:"phone"`
-		Timezone      string `json:"timezone"`
+		EventTypeSlug   string   `json:"event_type_slug"`
+		StartAt         string   `json:"start_at"`
+		Name            string   `json:"name"`
+		Email           string   `json:"email"`
+		Phone           string   `json:"phone"`
+		Guests          []string `json:"guests"`
+		CountConversion bool     `json:"count_conversion"`
+		Timezone        string   `json:"timezone"`
 		// Language is the resolved page locale code (e.g. "es") the client already knows —
 		// sent explicitly rather than re-derived from Accept-Language/cookie server-side,
 		// since the embed widget's cross-origin fetch can't rely on the same-origin
@@ -800,14 +818,18 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 		// Deliberately NOT named "company": browsers map that to the organization
 		// autofill entry (ignoring autocomplete="off") and fill this invisible field
 		// for real humans, who are then rejected as bots (#33).
-		Honeypot string `json:"hp_extra"`
-		Answers  []struct {
-			QuestionID string `json:"question_id"`
-			Value      string `json:"value"`
-		} `json:"answers"`
+		Honeypot string           `json:"hp_extra"`
+		Answers  []booking.Answer `json:"answers"`
 	}
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	// Scope the initial lookup as well as a lost-response replay. A replay
+	// must never emit a booking response for a different client origin.
+	if site := guestSite(r.Context()); site != nil && site.Events[req.EventTypeSlug] == "" {
+		http.NotFound(w, r)
 		return
 	}
 
@@ -831,6 +853,9 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 		if len(idemKey) > 255 {
 			h.writeError(w, http.StatusBadRequest, "Idempotency-Key must be at most 255 characters")
 			return
+		}
+		if s := guestSite(r.Context()); s != nil {
+			idemKey = idemHash([]byte(s.Origin + "\x00" + s.Events[req.EventTypeSlug] + "\x00" + idemKey))
 		}
 		reqHash := idemHash(rawBody)
 		rec, replay, err := h.claimIdempotencyKey(r.Context(), idemKey, reqHash)
@@ -893,8 +918,13 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 	}
 
 	et, err := h.loadBookableEventType(r.Context(), req.EventTypeSlug)
-	if err != nil {
+	if err != nil || (staffHost == "" && extractAPIKey(r) == "" && !h.siteEvent(r.Context(), req.EventTypeSlug, et.ID)) {
 		h.writeError(w, http.StatusNotFound, "event type not found")
+		return
+	}
+
+	if len(req.Guests) > 0 && (staffHost != "" || extractAPIKey(r) != "" || et.InviteDelivery != booking.InviteByCalnode || et.PriceCents != 0 || !h.inviteSenderReady(r.Context())) {
+		h.writeError(w, http.StatusUnprocessableEntity, loc.T("invalid_guest_list"))
 		return
 	}
 
@@ -962,6 +992,10 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 		h.writeError(w, http.StatusConflict, "this slot is no longer available")
 		return
 	}
+	if staffHost == "" && !h.publicSlotOnGrid(r.Context(), et, hosts, startAt) {
+		h.writeError(w, http.StatusConflict, "this slot is no longer available")
+		return
+	}
 	if err := h.validateBookingTime(r.Context(), et, et.RoutingMode, candidates, required, startAt.UTC(), endAt); err != nil {
 		h.writeError(w, http.StatusConflict, "this slot is no longer available")
 		return
@@ -987,17 +1021,19 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 		return
 	}
 	b, err := h.bookingSvc.Create(r.Context(), booking.CreateParams{
-		GuestPage:     staffHost == "" && extractAPIKey(r) == "",
-		EventTypeID:   et.ID,
-		HostIDs:       candidates,
-		RoutingMode:   et.RoutingMode,
-		RRStrategy:    et.RRStrategy,
-		RequiredHosts: required,
-		OptionalHosts: optional,
-		StartAt:       startAt.UTC(),
-		EndAt:         endAt,
-		LocationValue: locValue,
-		LocationType:  et.LocationType,
+		GuestPage:       staffHost == "" && extractAPIKey(r) == "",
+		GuestEmails:     req.Guests,
+		CountConversion: req.CountConversion && countGuestConversions(r.Context(), et.PriceCents),
+		EventTypeID:     et.ID,
+		HostIDs:         candidates,
+		RoutingMode:     et.RoutingMode,
+		RRStrategy:      et.RRStrategy,
+		RequiredHosts:   required,
+		OptionalHosts:   optional,
+		StartAt:         startAt.UTC(),
+		EndAt:           endAt,
+		LocationValue:   locValue,
+		LocationType:    et.LocationType,
 		Organizer: booking.Attendee{
 			Name:         req.Name,
 			Email:        req.Email,
@@ -1010,8 +1046,16 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 		InviteDelivery:      et.InviteDelivery,
 	})
 	if err != nil {
+		if errors.Is(err, booking.ErrQuestionsChanged) {
+			h.writeError(w, http.StatusBadRequest, loc.T("err_questions_changed"))
+			return
+		}
 		if errors.Is(err, booking.ErrDoubleBooked) {
 			h.writeError(w, http.StatusConflict, "this slot is no longer available")
+			return
+		}
+		if errors.Is(err, booking.ErrGuestList) {
+			h.writeError(w, http.StatusUnprocessableEntity, loc.T("invalid_guest_list"))
 			return
 		}
 		if errors.Is(err, booking.ErrEmailThrottled) {
@@ -1047,7 +1091,7 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 			h.writeError(w, http.StatusServiceUnavailable, "payments are temporarily unavailable")
 			return
 		}
-		checkoutURL, err := h.startBookingCheckout(r.Context(), provider, b.ID, et.PriceCents, et.Currency, et.Name, req.EventTypeSlug, req.Email)
+		checkoutURL, err := h.startBookingCheckout(r.Context(), provider, b.ID, et.ID, et.PriceCents, et.Currency, et.Name, req.EventTypeSlug, req.Email)
 		if err != nil {
 			h.logger.ErrorContext(r.Context(), "create booking: start checkout", "error", err, "booking_id", b.ID)
 			_ = h.bookingSvc.CancelByID(r.Context(), b.ID, "checkout failed")
@@ -1098,7 +1142,7 @@ func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHos
 	}
 	// Keep the receipt out of the replayable body, cross-origin embeds, and
 	// pages running third-party scripts. Email gets a separate token.
-	if wantsGuestReceipt(r) && extractAPIKey(r) == "" && h.guestReceiptAllowed(r.Context()) {
+	if wantsGuestReceipt(r) && extractAPIKey(r) == "" && (guestSite(r.Context()) != nil || h.guestReceiptAllowed(r.Context())) {
 		if token, err := h.bookingSvc.IssueManageToken(r.Context(), b.ID); err == nil {
 			setGuestReceipt(w, token)
 		} else {
@@ -1200,7 +1244,7 @@ func (h *Handler) mintMeetingLink(ctx context.Context, b *booking.Booking, in bo
 				DurationMinutes: int(b.EndAt.Sub(b.StartAt).Minutes()),
 				Timezone:        in.OrganizerTimezone,
 			})
-			if join != "" {
+			if join = zoom.GuestLocation("zoom", join); join != "" {
 				meetURL = join
 				b.LocationValue = join
 				bData.LocationValue = join
@@ -1300,7 +1344,7 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 			Start:          b.StartAt,
 			End:            b.EndAt,
 			OrganizerName:  in.OrganizerName,
-			OrganizerEmail: calendarInvitee(b.InviteDelivery, in.OrganizerEmail),
+			OrganizerEmail: calendarInvitee(b.InviteDelivery, in.OrganizerEmail, host.IsPrimary),
 			AddMeet:        autoGenMeet && host.IsPrimary,
 		})
 		if err != nil {
@@ -1319,7 +1363,7 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 		}
 		if host.IsPrimary {
 			if _, err := h.db.ExecContext(ctx,
-				`UPDATE bookings SET external_event_id = ? WHERE id = ?`, eventID, b.ID); err != nil {
+				`UPDATE bookings SET external_event_id = ? WHERE id = ? AND host_id=? AND status='confirmed'`, eventID, b.ID, host.UserID); err != nil {
 				h.logger.Error("save gcal event id", "error", err, "booking_id", b.ID)
 			}
 		}
@@ -1340,12 +1384,17 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 			// Persist the generated Meet link so the confirmation emails (sent after
 			// this), the booking record, and the manage page show it. bData feeds the
 			// emails; updating it here reaches every send that follows.
+			res, err := h.db.ExecContext(ctx,
+				`UPDATE bookings SET location_value = ? WHERE id = ? AND host_id=? AND status='confirmed'`, link, b.ID, host.UserID)
+			if err != nil {
+				h.logger.Error("save meet link", "error", err, "booking_id", b.ID)
+				return
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return
+			}
 			meetURL = link
 			bData.LocationValue = link
-			if _, err := h.db.ExecContext(ctx,
-				`UPDATE bookings SET location_value = ? WHERE id = ?`, link, b.ID); err != nil {
-				h.logger.Error("save meet link", "error", err, "booking_id", b.ID)
-			}
 		}
 		break
 	}
@@ -1455,6 +1504,7 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 	}
 	bData := mailer.BookingData{
 		BookingID:         b.ID,
+		EventTypeID:       b.EventTypeID,
 		EventTypeName:     in.EventTypeName,
 		EventTypeSlug:     in.EventTypeSlug,
 		OrganizerName:     in.OrganizerName,
@@ -1462,6 +1512,7 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 		OrganizerTimezone: in.OrganizerTimezone,
 		StartAt:           b.StartAt,
 		EndAt:             b.EndAt,
+		LocationType:      in.LocationType,
 		LocationValue:     b.LocationValue,
 		BaseURL:           h.publicURL(),
 		Locale:            i18n.Get(in.OrganizerLocale),
@@ -1480,7 +1531,7 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 	if tok, err := h.bookingSvc.IssueManageToken(ctx, b.ID); err != nil {
 		h.logger.Error("issue manage token", "error", err, "booking_id", b.ID)
 	} else {
-		bData.ManageURL = h.publicURL() + "/manage/" + tok
+		bData.ManageURL = bData.BaseURL + "/manage/" + tok
 	}
 	var msgNote, subjNote sql.NullString
 	_ = h.db.QueryRowContext(ctx, `SELECT msg_confirmation, subj_confirmation FROM event_types WHERE id = ?`, b.EventTypeID).
@@ -1522,10 +1573,14 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 	// primary host's notification preference (matches prior behaviour).
 	bData.HostName, bData.HostEmail = primaryHost(hosts).Name, primaryHost(hosts).Email
 	h.applyInviteDelivery(mailCtx, &bData, b.InviteDelivery, b.HostID)
-	bData.ICSSequence = int(b.UpdatedAt.Unix())
+	bData.ICSSequence = h.inviteSequence(mailCtx, b)
 	if primaryPrefs.NotifyConfirmation {
 		if err := h.sendWithRetry(mailCtx, b, "attendee", func() error {
-			return mailer.SendConfirmationToAttendee(mailCtx, h.mailer, bData)
+			if err := mailer.SendConfirmationToAttendee(mailCtx, h.mailer, bData); err != nil {
+				return err
+			}
+			h.awaitConference(mailCtx, b, bData)
+			return nil
 		}); err != nil {
 			confirmFailed = true
 		}
@@ -1541,8 +1596,11 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 	}
 }
 
-// GetBooking handles GET /v1/bookings/{id} (public — accessible with just the booking ID).
+// GetBooking returns only receipt status to an anonymous caller. Calendar
+// UIDs and embed callbacks can reveal an ID to others attending the event.
+// An ID does not confer access to personal, conference, or payment details.
 func (h *Handler) GetBooking(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	id := r.PathValue("id")
 	b, err := h.bookingSvc.Get(r.Context(), id)
 	if err != nil {
@@ -1553,6 +1611,22 @@ func (h *Handler) GetBooking(w http.ResponseWriter, r *http.Request) {
 		h.logger.ErrorContext(r.Context(), "get booking", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
+	}
+	user, authenticated := userFromContext(r.Context())
+	if !authenticated {
+		h.writeJSON(w, http.StatusOK, map[string]string{"id": b.ID, "status": b.Status, "invite_delivery": toBookingJSON(b).InviteDelivery})
+		return
+	}
+	if !user.IsAdmin && user.ID != b.HostID {
+		var assigned bool
+		if err := h.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM booking_hosts WHERE booking_id=? AND user_id=?)`, id, user.ID).Scan(&assigned); err != nil {
+			h.writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !assigned {
+			h.writeError(w, http.StatusNotFound, "booking not found")
+			return
+		}
 	}
 	h.writeJSON(w, http.StatusOK, toBookingJSON(b))
 }
@@ -1758,22 +1832,22 @@ func (h *Handler) enrichBookings(ctx context.Context, bookings []booking.Booking
 		return nil, err
 	}
 
-	// Organizer attendee. Three columns, so it doesn't fit scanPairs; ph is a generated
+	// Organizer first, then additional attendees. The IN clause is a generated
 	// run of "?" and every id is bound.
 	rows, err := h.db.QueryContext(ctx, // #nosec G701 -- ph is placeholders(), a generated run of "?"; every value is bound via ids..., never concatenated into the SQL text
-		`SELECT booking_id, name, email FROM booking_attendees
-		 WHERE booking_id IN (`+ph+`) AND is_organizer = 1`, ids...) // #nosec G202 -- ph is a generated run of "?" placeholders; every value is bound via ids...
+		`SELECT booking_id, name, email, rsvp_status FROM booking_attendees
+		 WHERE booking_id IN (`+ph+`) ORDER BY is_organizer DESC, id`, ids...) // #nosec G202 -- ph is a generated run of "?" placeholders; every value is bound via ids...
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var bid, name, email string
-		if err := rows.Scan(&bid, &name, &email); err != nil {
+		var bid, name, email, status string
+		if err := rows.Scan(&bid, &name, &email, &status); err != nil {
 			continue
 		}
 		if i, ok := idxByID[bid]; ok {
-			items[i].Attendees = append(items[i].Attendees, attendeeJSON{Name: name, Email: email})
+			items[i].Attendees = append(items[i].Attendees, attendeeJSON{Name: name, Email: email, RSVPStatus: status})
 		}
 	}
 	return items, rows.Err()
@@ -1959,7 +2033,7 @@ func (h *Handler) cancelSideEffects(b booking.Booking) {
 		}
 	}
 	h.applyInviteDelivery(ctx, &d, b.InviteDelivery, b.HostID)
-	d.ICSSequence = int(b.UpdatedAt.Unix())
+	d.ICSSequence = h.inviteSequence(ctx, &b)
 	if primaryPrefs.NotifyCancellation {
 		if err := mailer.SendCancellationToAttendee(ctx, h.mailer, d); err != nil {
 			h.logger.Error("booking cancellation email (attendee)", "error", err, "booking_id", b.ID)
@@ -2089,6 +2163,7 @@ func (h *Handler) displayHostsForBooking(ctx context.Context, bookingID string) 
 			continue
 		}
 		hd.Initial = firstRune(hd.Name)
+		hd.AvatarURL = approvedAvatar(guestSite(ctx), hd.AvatarURL)
 		out = append(out, hd)
 	}
 	return out
@@ -2116,8 +2191,10 @@ func (h *Handler) loadHostIntoData(ctx context.Context, hostID string, d *mailer
 func (h *Handler) loadCancellationData(ctx context.Context, b *booking.Booking) (mailer.BookingData, error) {
 	var d mailer.BookingData
 	d.BookingID = b.ID
+	d.EventTypeID = b.EventTypeID
 	d.StartAt = b.StartAt
 	d.EndAt = b.EndAt
+	d.LocationType = b.LocationType
 	d.LocationValue = b.LocationValue
 	d.CancellationReason = b.CancellationReason
 

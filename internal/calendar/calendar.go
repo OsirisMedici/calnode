@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/calnode/calnode/internal/slots"
@@ -27,6 +28,7 @@ type CreateEventParams struct {
 	OrganizerName  string
 	OrganizerEmail string
 	AddMeet        bool
+	Generation     int // host changes on this booking when the event was first created
 }
 
 // EventKey keeps a booking's retries on the same provider resource. Hosts sharing
@@ -36,7 +38,12 @@ func (p CreateEventParams) EventKey(hostID string) string {
 	if p.BookingID == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte("calnode-event-v1\x00" + p.BookingID + "\x00" + hostID))
+	seed := "calnode-event-v1\x00" + p.BookingID + "\x00" + hostID
+	if p.Generation > 0 {
+		// A provider refuses the ID of an event it already deleted.
+		seed += "\x00" + strconv.Itoa(p.Generation)
+	}
+	sum := sha256.Sum256([]byte(seed))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -210,11 +217,8 @@ func (s *Service) CanAutoGenerate(ctx context.Context, userID, locType string) (
 // Disconnect removes all calendar connections for the user (any provider), including their
 // per-account calendar selections.
 //
-// connection_calendars has no foreign key to calendar_connections on purpose - the
-// connection row is deleted and re-inserted under a new id on every token refresh, so an FK
-// would cascade a user's selections away hourly (see migration 00049). The cost of that
-// decision is that disconnect flows must clear the rows themselves, which is exactly what
-// was missing: the migration's own comment claimed they did, and nothing did.
+// Calendar selections survive grant replacement. Explicit disconnects must
+// clear those rows themselves (see migration 00049).
 func (s *Service) Disconnect(ctx context.Context, userID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -266,11 +270,8 @@ func (s *Service) Connections(ctx context.Context, userID string) ([]Connection,
 // SetDestination makes one connected ACCOUNT the user's single write destination (clearing
 // the flag on the rest).
 //
-// Keyed on (provider, accountEmail) rather than the connection row id: that id is recreated
-// on every OAuth token refresh, and listing an account's calendars can itself trigger one.
-// A page that had loaded before the refresh then held a dead id, and choosing a destination
-// failed with "calendar connection not found" for no reason the user could see. The
-// calendars endpoints were already hardened this way; this one was not.
+// A reconnect can replace the connection row, so identify the account by
+// provider and email to keep existing account pickers usable.
 func (s *Service) SetDestination(ctx context.Context, userID, provider, accountEmail string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -312,11 +313,8 @@ func (s *Service) SetDestination(ctx context.Context, userID, provider, accountE
 // DisconnectOne removes ONE connected account and its calendar selections. If it was the
 // write destination, the oldest remaining connection is promoted so the user keeps a target.
 //
-// Keyed on (provider, accountEmail), not the connection row id, for the same reason as
-// SetDestination: the id is recreated on every token refresh. The previous version was
-// worse than a wrong lookup - a stale id hit "no rows" and returned nil, so the API replied
-// 204 Success having deleted nothing, and the account simply stayed on the page with no
-// error to explain it. A missing account is now reported, not swallowed.
+// As with SetDestination, account identity survives a grant replacement.
+// A missing account is reported to the caller.
 func (s *Service) DisconnectOne(ctx context.Context, userID, provider, accountEmail string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -396,6 +394,30 @@ func (s *Service) FreeBusy(ctx context.Context, userID string, from, to time.Tim
 // protected by Raven's atomic capacity ledger. Providers without event identity
 // support keep all busy time rather than making an unsafe interval subtraction.
 func (s *Service) FreeBusyExcluding(ctx context.Context, userID string, from, to time.Time, exclusions []EventExclusion) ([]slots.Interval, error) {
+	// An unavailable provider must not turn a selected busy calendar into
+	// free time. An account with every calendar explicitly unchecked is inert.
+	if s.db != nil {
+		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT c.provider FROM calendar_connections c
+   WHERE c.user_id=? AND c.check_conflicts=1 AND COALESCE((
+     SELECT MAX(cc.check_conflicts) FROM connection_calendars cc WHERE cc.user_id=c.user_id
+      AND cc.provider=c.provider AND cc.account_email=COALESCE(c.account_email,'')),1)=1`, userID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			if s.providers[name] == nil {
+				return nil, errors.New("calendar: selected conflict provider unavailable")
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	type result struct {
 		busy []slots.Interval
 		err  error
@@ -440,14 +462,58 @@ func (s *Service) FreeBusyExcluding(ctx context.Context, userID string, from, to
 // alongside the event id: the provider stamp is what routes later updates and cancels
 // after a destination move (issue #58).
 func (s *Service) CreateEvent(ctx context.Context, userID string, p CreateEventParams) (string, string, string, string, error) {
-	if pr := s.providerForDestination(ctx, userID); pr != nil {
-		eventID, joinURL, calendarID, err := pr.CreateEvent(ctx, userID, p)
+	var pr Provider
+	var target eventTarget
+	if p.BookingID != "" {
+		var err error
+		target, err = s.pinTarget(ctx, userID, p)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", "", "", nil
+		}
 		if err != nil {
 			return "", "", "", "", err
 		}
-		return eventID, joinURL, calendarID, pr.Name(), nil
+		pr = s.providers[target.provider]
+		if pr == nil {
+			return "", "", "", "", errors.New("calendar: booking provider unavailable")
+		}
+		if target.attemptedAt != "" {
+			id, link, err := s.readAttempt(ctx, userID, p.BookingID, target)
+			if err != nil {
+				return "", "", "", "", err
+			}
+			if id != "" {
+				return id, link, target.calendar, target.provider, nil
+			}
+		}
+		// A second caller can have loaded its missing seat before another
+		// worker committed the attachment. Never replay a completed create.
+		if target.attemptedStart != "" && target.eventID != "" {
+			return "", "", "", "", errTargetChanged
+		}
+		if _, ok := pr.(BookingEventReader); ok && target.eventID == "" {
+			if err := s.beginAttempt(ctx, userID, p, &target); err != nil {
+				return "", "", "", "", err
+			}
+		}
+		ctx = context.WithValue(ctx, targetKey{}, target)
+		p.AddMeet, p.Generation = target.addMeet, target.generation
+	} else {
+		pr = s.providerForDestination(ctx, userID)
+		if pr == nil {
+			return "", "", "", "", nil
+		}
 	}
-	return "", "", "", "", nil
+	eventID, joinURL, calendarID, err := pr.CreateEvent(ctx, userID, p)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	if p.BookingID != "" && eventID != "" {
+		if err := s.bindEvent(ctx, userID, p.BookingID, eventID, target); err != nil {
+			return "", "", "", "", err
+		}
+	}
+	return eventID, joinURL, calendarID, pr.Name(), nil
 }
 
 // providerForEvent resolves the provider an existing event belongs to: the stamped
@@ -465,10 +531,10 @@ func (s *Service) providerForEvent(ctx context.Context, userID, eventID, storedP
 		if pr == nil {
 			return nil, errors.New("calendar: original event provider unavailable")
 		}
-		// Google and Microsoft use the host's destination credentials.
+		// Legacy Google and Microsoft events use destination credentials.
 		// CalDAV can locate a non-destination connection by the event URL.
 		check := pr.HasDestination
-		if storedProvider == "caldav" {
+		if _, _, pinned := EventDestination(ctx); pinned || storedProvider == "caldav" {
 			check = pr.Connected
 		}
 		if ok, err := check(ctx, userID); err != nil {
@@ -492,6 +558,10 @@ func (s *Service) providerForEvent(ctx context.Context, userID, eventID, storedP
 // the stamped provider recorded alongside it ("" for pre-stamp rows: recognition, then
 // the user's current destination).
 func (s *Service) UpdateEvent(ctx context.Context, userID, calendarID, eventID, provider string, start, end time.Time) error {
+	ctx, err := s.eventContext(ctx, userID, provider, eventID)
+	if err != nil {
+		return err
+	}
 	pr, err := s.providerForEvent(ctx, userID, eventID, provider)
 	if err != nil || pr == nil {
 		return err
@@ -502,9 +572,20 @@ func (s *Service) UpdateEvent(ctx context.Context, userID, calendarID, eventID, 
 // CancelEvent deletes an event. calendarID and provider are the ones recorded at
 // creation; provider "" falls back as for UpdateEvent.
 func (s *Service) CancelEvent(ctx context.Context, userID, calendarID, eventID, provider string) error {
+	ctx, err := s.eventContext(ctx, userID, provider, eventID)
+	if err != nil {
+		return err
+	}
 	pr, err := s.providerForEvent(ctx, userID, eventID, provider)
 	if err != nil || pr == nil {
 		return err
 	}
-	return pr.CancelEvent(ctx, userID, calendarID, eventID)
+	if err := pr.CancelEvent(ctx, userID, calendarID, eventID); err != nil {
+		return err
+	}
+	if _, _, pinned := EventDestination(ctx); pinned {
+		_, err = s.db.ExecContext(ctx, `DELETE FROM booking_calendar_targets WHERE user_id=? AND provider=? AND event_id=?
+   AND NOT EXISTS(SELECT 1 FROM booking_hosts bh WHERE bh.booking_id=booking_calendar_targets.booking_id AND bh.user_id=booking_calendar_targets.user_id)`, userID, provider, eventID)
+	}
+	return err
 }

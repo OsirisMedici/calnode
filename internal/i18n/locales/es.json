@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Incluir esta reserva en las estadísticas anónimas.",
+  "guest_emails": "Invitados adicionales (máximo %d)",
+  "guest_hint": "Separa los correos con comas. Cada persona recibirá una invitación privada.",
+  "invalid_guest_list": "Comprueba el límite e introduce correos distintos. Omite tu propia dirección.",
+  "guest_name": "Invitado",
   "book_by_chat": "Reservar por chat",
   "close": "Cerrar",
   "assistant_greeting": "¡Hola! Dime más o menos cuándo te gustaría reunirte, por ejemplo «el martes por la tarde» o «la próxima semana», y buscaré un horario. Siempre puedes usar el calendario en su lugar.",
@@ -156,6 +161,7 @@
   "err_booking_limit": "Ya tienes el número máximo de reservas próximas para este evento. Cancela una reserva existente o espera a que pase alguna antes de volver a reservar.",
   "err_email_throttled": "Demasiadas reservas desde esta dirección de correo recientemente. Inténtalo de nuevo más tarde.",
   "err_required_field": "falta el campo obligatorio %q",
+  "err_questions_changed": "Las preguntas de la reserva han cambiado. Recarga la página y revisa tus respuestas.",
   "err_required_checkbox": "Debes marcar %q",
   "err_invalid_option": "opción no válida para %[1]q: %[2]q no es una opción permitida",
 

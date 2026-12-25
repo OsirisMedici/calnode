@@ -127,3 +127,23 @@ func TestEmbedJSDoesNotDependOnBookingLogic(t *testing.T) {
 		}
 	}
 }
+
+// The guest label carries its limit as %d so each language can place it. Both surfaces
+// must fill it in; the embed once printed the raw placeholder with the limit appended.
+func TestGuestLabelFillsLimit(t *testing.T) {
+	for _, l := range i18n.SupportedLocales() {
+		if n := strings.Count(i18n.Get(l.Code).T("guest_emails"), "%d"); n != 1 {
+			t.Errorf("%s: guest_emails has %d limit placeholders; want 1", l.Code, n)
+		}
+	}
+	var buf bytes.Buffer
+	if err := bookTmpl.Execute(&buf, bookPageData{T: i18n.Default().T, MaxGuests: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "Additional guests (up to 3)") {
+		t.Error("booking page does not fill in the guest limit")
+	}
+	if !strings.Contains(string(embedJS), `t(this.i18n, 'guest_emails').replace('%d', this.info.max_guests)`) {
+		t.Error("embed does not fill in the guest limit")
+	}
+}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/calnode/calnode/internal/db"
 	"github.com/calnode/calnode/internal/uid"
+	"github.com/calnode/calnode/internal/zoom"
 )
 
 // Service handles booking creation and lifecycle.
@@ -207,6 +208,18 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Booking, error) 
 		return nil, fmt.Errorf("booking: insert attendee: %w", err)
 	}
 
+	if err := insertGuests(ctx, tx, p, bookingID, tz, locale); err != nil {
+		return nil, err
+	}
+
+	// Calendar availability may have taken time after initial validation.
+	// Recheck after the reservation write has locked out concurrent edits.
+	if p.GuestPage || p.Answers != nil {
+		if err := checkQuestionRevisions(ctx, tx, p.EventTypeID, p.Answers); err != nil {
+			return nil, fmt.Errorf("booking: recheck questions: %w", err)
+		}
+	}
+
 	for _, ans := range p.Answers {
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO booking_answers (id, booking_id, question_id, value)
@@ -220,6 +233,13 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Booking, error) 
 	// Question edits and cascade deletes must never rewrite a guest's consent.
 	// Only snapshot questions belonging to this event, before committing.
 	if p.GuestPage {
+		// Rejected reservations roll back and idempotent retries skip Create.
+		if p.CountConversion {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO guest_conversion_totals(event_type_id,day,total)
+         VALUES(?,date('now'),1) ON CONFLICT(event_type_id,day) DO UPDATE SET total=total+1`, p.EventTypeID); err != nil {
+				return nil, fmt.Errorf("booking: record conversion: %w", err)
+			}
+		}
 		var count int
 		err = tx.QueryRowContext(ctx, `
 			UPDATE raven_booking_changes SET guest_page=1, answers_json=(
@@ -335,10 +355,9 @@ const bookingColumns = `id, event_type_id, host_id, start_at, end_at, status,
 	       payment_status, amount_paid_cents, amount_paid_currency, location_type,
 	       confirm_failed, invite_delivery`
 
-// Slot generation expands the existing busy interval by the requested event's
-// before/after buffers. Testing a new appointment against unexpanded database
-// rows is equivalent when we apply the buffers to the opposite ends of the
-// candidate. Keep the actual booking times unchanged.
+// Reserve the incoming event's preparation and wrap-up time. Raven capacity
+// items are already padded, while nativeHostBusy reads the other event's own
+// margins. The appointment times themselves stay unchanged.
 func conflictWindow(ctx context.Context, tx *sql.Tx, eventID string, start, end time.Time) (string, string, error) {
 	var before, after int
 	if err := tx.QueryRowContext(ctx, `SELECT buffer_before_minutes, buffer_after_minutes FROM event_types WHERE id = ?`, eventID).Scan(&before, &after); err != nil {
@@ -347,8 +366,8 @@ func conflictWindow(ctx context.Context, tx *sql.Tx, eventID string, start, end 
 	if !start.Before(end) || before < 0 || after < 0 || int64(before) > math.MaxInt64/int64(time.Minute) || int64(after) > math.MaxInt64/int64(time.Minute) {
 		return "", "", ErrDoubleBooked
 	}
-	return start.UTC().Add(-time.Duration(after) * time.Minute).Format(time.RFC3339Nano),
-		end.UTC().Add(time.Duration(before) * time.Minute).Format(time.RFC3339Nano), nil
+	return start.UTC().Add(-time.Duration(before) * time.Minute).Format(time.RFC3339Nano),
+		end.UTC().Add(time.Duration(after) * time.Minute).Format(time.RFC3339Nano), nil
 }
 
 // hostBusy reports whether hostID has any non-cancelled booking overlapping
@@ -359,6 +378,16 @@ func conflictWindow(ctx context.Context, tx *sql.Tx, eventID string, start, end 
 // excludeBookingID excludes the booking being modified from its own overlap check
 // (Reschedule/ReassignHost); pass "" when there's no booking yet to exclude (Create).
 func hostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, excludeBookingID string) (bool, error) {
+	// A member can be archived between the availability check and the write.
+	// Treat them as busy under this transaction so rotation and optional seats
+	// can fall through, while required seats and reassignments fail closed.
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND archived_at IS NULL)`, hostID).Scan(&active); err != nil {
+		return false, err
+	}
+	if !active {
+		return true, nil
+	}
 	reserved, err := ravenHostBusy(ctx, tx, hostID, start, end, "", "")
 	if err != nil {
 		return false, err
@@ -374,6 +403,7 @@ func nativeHostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, exclude
 	err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM bookings b
 		JOIN booking_hosts bh ON bh.booking_id = b.id
+		JOIN event_types e ON e.id = b.event_type_id
 		WHERE (bh.user_id = ? OR EXISTS (
             SELECT 1 FROM connection_calendars checked
             JOIN connection_calendars destination
@@ -383,7 +413,8 @@ func nativeHostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, exclude
             WHERE checked.user_id = ? AND checked.check_conflicts = 1
               AND destination.user_id = bh.user_id AND destination.is_destination = 1
         )) AND b.status != 'cancelled' AND b.id != ?
-		  AND julianday(b.start_at) < julianday(?) AND julianday(b.end_at) > julianday(?)`,
+		  AND julianday(b.start_at, '-' || max(0,e.buffer_before_minutes) || ' minutes') < julianday(?)
+			  AND julianday(b.end_at, '+' || max(0,e.buffer_after_minutes) || ' minutes') > julianday(?)`,
 		hostID, hostID, excludeBookingID, end, start).Scan(&n)
 	return n > 0, err
 }
@@ -615,6 +646,29 @@ func (s *Service) Reschedule(ctx context.Context, bookingID string, newStart, ne
 // ErrDoubleBooked if the new host already has an overlapping confirmed booking.
 // Reassigning to the current host is a no-op that returns the booking unchanged.
 func (s *Service) ReassignHost(ctx context.Context, bookingID, newHostID string) (*Booking, error) {
+	return s.ReassignSeat(ctx, bookingID, SeatChange{ToHostID: newHostID})
+}
+
+var ErrFixedPage = errors.New("booking: a published Raven calendar has a fixed host")
+
+// ErrHostCleanupPending keeps the pinned account of an old event until that
+// event is deleted. The host can return to the booking after that.
+var ErrHostCleanupPending = errors.New("booking: previous host event cleanup is pending")
+
+// SeatChange carries the admin and booking version observed before the
+// external calendar lookup. Internal primary-only calls omit that preflight.
+type SeatChange struct {
+	FromHostID, ToHostID string
+	AdminID, UpdatedAt   string
+}
+
+var ErrSeatChanged = errors.New("booking: assignment or permissions changed during calendar check")
+
+// ReassignSeat replaces only the specified host. An omitted source is the
+// primary host for existing callers. Missing explicit seats must never fall
+// back to the primary when an offboarding screen is stale.
+func (s *Service) ReassignSeat(ctx context.Context, bookingID string, change SeatChange) (*Booking, error) {
+	fromHostID, newHostID := change.FromHostID, change.ToHostID
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("booking: begin tx: %w", err)
@@ -628,8 +682,48 @@ func (s *Service) ReassignHost(ctx context.Context, bookingID, newHostID string)
 	if b.Status == "cancelled" {
 		return nil, ErrAlreadyCancelled
 	}
+	if change.AdminID != "" {
+		var current bool
+		if err := tx.QueryRowContext(ctx, `
+   SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_admin=1 AND archived_at IS NULL)
+    AND EXISTS(SELECT 1 FROM bookings WHERE id=? AND updated_at=?)`,
+			change.AdminID, bookingID, change.UpdatedAt).Scan(&current); err != nil {
+			return nil, err
+		}
+		if !current {
+			return nil, ErrSeatChanged
+		}
+	}
+	if fromHostID == "" {
+		fromHostID = b.HostID
+	}
+	var fixed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM raven_fixed_pages WHERE event_type_id=?)`, b.EventTypeID).Scan(&fixed); err != nil {
+		return nil, err
+	}
+	if fixed && fromHostID != newHostID {
+		return nil, ErrFixedPage
+	}
+	primary := fromHostID == b.HostID
+	if !primary {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM booking_hosts WHERE booking_id=? AND user_id=? AND is_primary=0)`, bookingID, fromHostID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, ErrNotFound
+		}
+	}
+	if fromHostID == newHostID {
+		return b, nil
+	}
 	if b.HostID == newHostID {
-		return b, nil // already this host — nothing to do
+		return nil, ErrHostAlreadyAssigned
+	}
+	if pending, err := HostCleanupPending(ctx, tx, bookingID, newHostID); err != nil {
+		return nil, err
+	} else if pending {
+		return nil, ErrHostCleanupPending
 	}
 
 	startStr, endStr, err := conflictWindow(ctx, tx, b.EventTypeID, b.StartAt, b.EndAt)
@@ -656,32 +750,43 @@ func (s *Service) ReassignHost(ctx context.Context, bookingID, newHostID string)
 		return nil, ErrHostAlreadyAssigned
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// Preserve the original calendar address before detaching its seat. The
+	// booking-level ID is a legacy fallback for the primary seat only.
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE bookings SET host_id = ?, updated_at = ? WHERE id = ?`,
-		newHostID, now, bookingID); err != nil {
-		if db.IsUniqueViolation(err) {
-			return nil, ErrDoubleBooked
-		}
-		return nil, fmt.Errorf("booking: reassign update: %w", err)
+		INSERT INTO retired_host_events(booking_id,user_id,event_id,calendar_id,provider)
+		SELECT b.id, ?1, COALESCE(NULLIF(bh.external_event_id,''), CASE WHEN b.host_id=?1 THEN b.external_event_id END),
+		       COALESCE(bh.external_calendar_id,''), COALESCE(bh.external_provider,'')
+		FROM bookings b LEFT JOIN booking_hosts bh ON bh.booking_id=b.id AND bh.user_id=?1
+		WHERE b.id=?2 AND (COALESCE(bh.external_event_id,'')<>'' OR (b.host_id=?1 AND COALESCE(b.external_event_id,'')<>''))`,
+		fromHostID, bookingID); err != nil {
+		return nil, fmt.Errorf("booking: retire host calendar: %w", err)
 	}
 
-	// Move the primary seat in the same transaction. hostBusy reads booking_hosts, so a
-	// booking whose host_id moved while its seat did not left the new host looking free
-	// (bookable twice at this time) and the old host blocked; this used to run after the
-	// commit, with a failure only logged. The calendar event belonged to the old host, so
-	// its ids go too - the caller cancels it and writes the new host's.
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if primary {
+		if _, err := tx.ExecContext(ctx, `UPDATE bookings SET host_id=?, external_event_id=NULL, host_generation=host_generation+1, updated_at=? WHERE id=?`, newHostID, now, bookingID); err != nil {
+			if db.IsUniqueViolation(err) {
+				return nil, ErrDoubleBooked
+			}
+			return nil, fmt.Errorf("booking: reassign update: %w", err)
+		}
+		b.HostID = newHostID
+	} else if _, err := tx.ExecContext(ctx, `UPDATE bookings SET host_generation=host_generation+1, updated_at=? WHERE id=?`, now, bookingID); err != nil {
+		return nil, fmt.Errorf("booking: reassign co-host: %w", err)
+	}
+
 	res, err := tx.ExecContext(ctx, `
-		UPDATE booking_hosts SET user_id = ?, external_event_id = NULL,
-		       external_calendar_id = NULL, external_provider = '', needs_sync = 0
-		WHERE booking_id = ? AND is_primary = 1`, newHostID, bookingID)
+		UPDATE booking_hosts SET user_id=?, external_event_id=NULL, external_calendar_id=NULL, external_provider='', needs_sync=0
+		WHERE booking_id=? AND user_id=? AND is_primary=?`, newHostID, bookingID, fromHostID, primary)
 	if err != nil {
 		return nil, fmt.Errorf("booking: reassign seat: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 { // legacy booking with no booking_hosts rows
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO booking_hosts (id, booking_id, user_id, is_primary) VALUES (?, ?, ?, 1)`,
-			uid.New(), bookingID, newHostID); err != nil {
+	if n, _ := res.RowsAffected(); n == 0 {
+		if !primary {
+			return nil, ErrNotFound
+		}
+		// Legacy bookings may not have a primary booking_hosts row.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO booking_hosts(id,booking_id,user_id,is_primary) VALUES(?,?,?,1)`, uid.New(), bookingID, newHostID); err != nil {
 			return nil, fmt.Errorf("booking: reassign seat insert: %w", err)
 		}
 	}
@@ -690,7 +795,6 @@ func (s *Service) ReassignHost(ctx context.Context, bookingID, newHostID string)
 		return nil, fmt.Errorf("booking: reassign commit: %w", err)
 	}
 
-	b.HostID = newHostID
 	if t, err := time.Parse(time.RFC3339Nano, now); err == nil {
 		b.UpdatedAt = t
 	}
@@ -792,6 +896,7 @@ func scanBooking(s scanner) (*Booking, error) {
 	if b.UpdatedAt, parseErr = time.Parse(time.RFC3339Nano, updatedStr); parseErr != nil {
 		return nil, fmt.Errorf("booking: parse updated_at %q: %w", updatedStr, parseErr)
 	}
+	b.LocationValue = zoom.GuestLocation(b.LocationType, b.LocationValue)
 	b.ConfirmFailed = confirmFailed != 0
 	return &b, nil
 }

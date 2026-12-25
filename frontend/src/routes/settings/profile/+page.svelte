@@ -210,21 +210,21 @@
 				<div class="space-y-1.5">
 					<Label for="handle">{$t('settings.profile.handle.label')}</Label>
 					<Input id="handle" type="text" bind:value={handle} placeholder={$t('settings.profile.handle.placeholder')} />
-					{#if handleSlug}
+					{#each ($currentUser?.handle === handleSlug ? $currentUser?.directory_urls ?? [] : []) as link (link)}
 						<p class="text-xs text-muted-foreground">
 							{$t('settings.profile.handle.publicPage')}
 							<a
-								href={`/u/${handleSlug}`}
+								href={link}
 								target="_blank"
 								rel="noopener noreferrer"
-								class="font-mono text-primary hover:underline"
+								class="break-all font-mono text-primary hover:underline"
 							>
-								/u/{handleSlug}
+								{link}
 							</a>
 						</p>
 					{:else}
 						<p class="text-xs text-muted-foreground">{$t('settings.profile.handle.noPage')}</p>
-					{/if}
+					{/each}
 				</div>
 				<div class="space-y-1.5">
 					<Label class="text-muted-foreground">{$t('settings.profile.email.label')}</Label>

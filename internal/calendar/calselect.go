@@ -3,6 +3,7 @@ package calendar
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/calnode/calnode/internal/uid"
@@ -10,8 +11,7 @@ import (
 
 // accountExists reports whether the user has a live connection for (provider, accountEmail).
 // The picker is keyed on account identity rather than a calendar_connections.id because that
-// id is volatile: saveToken deletes and re-inserts the row (new id) on every token refresh —
-// including the refresh that listing calendars can trigger — which would strand a stale id.
+// id can change when a provider reconnects or migrates a grant.
 func (s *Service) accountExists(ctx context.Context, userID, provider, accountEmail string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,
@@ -77,29 +77,60 @@ func (s *Service) AccountCalendars(ctx context.Context, userID, provider, accoun
 	return out, nil
 }
 
+var ErrInvalidSelection = errors.New("calendar: invalid or stale calendar selection")
+
 // SetAccountCalendars replaces the saved selection for the connection's account. At most one
 // calendar across the whole user may be the destination (enforced by clearing others first).
 func (s *Service) SetAccountCalendars(ctx context.Context, userID, provider, accountEmail string, sels []CalendarSelection) error {
-	ok, err := s.accountExists(ctx, userID, provider, accountEmail)
+	// Calendar IDs can be URLs for CalDAV. Never trust a browser-supplied
+	// collection, display name or write permission. Recheck the grant in
+	// the transaction after the provider round trip.
+	var grant string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM calendar_connections WHERE user_id=? AND provider=? AND COALESCE(account_email,'')=?`, userID, provider, accountEmail).Scan(&grant); err != nil {
+		return err
+	}
+	pr := s.providers[provider]
+	if pr == nil {
+		return fmt.Errorf("calendar: provider %q not configured", provider)
+	}
+	list := pr.ListCalendars
+	if live, ok := pr.(interface {
+		ListCalendarsForWrite(context.Context, string, string) ([]CalendarInfo, error)
+	}); ok {
+		list = live.ListCalendarsForWrite
+	}
+	current, err := list(ctx, userID, accountEmail)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return sql.ErrNoRows
+	if len(current) == 0 || len(sels) != len(current) {
+		return ErrInvalidSelection
 	}
-
+	allowed := make(map[string]CalendarInfo, len(current))
+	for _, c := range current {
+		allowed[c.ID] = c
+	}
+	claimsDest := false
+	for i, c := range sels {
+		info, ok := allowed[c.ID]
+		if !ok || c.ID == "" || c.IsDestination && (!info.Writable || claimsDest) {
+			return ErrInvalidSelection
+		}
+		sels[i].CalendarInfo = info
+		delete(allowed, c.ID)
+		claimsDest = claimsDest || c.IsDestination
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
-
-	claimsDest := false
-	for _, c := range sels {
-		if c.IsDestination {
-			claimsDest = true
-			break
-		}
+	var liveID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM calendar_connections WHERE user_id=? AND provider=? AND COALESCE(account_email,'')=?`, userID, provider, accountEmail).Scan(&liveID); err != nil {
+		return err
+	}
+	if liveID != grant {
+		return ErrInvalidSelection
 	}
 	if !claimsDest {
 		if _, err := tx.ExecContext(ctx, `UPDATE calendar_connections SET is_destination=0 WHERE user_id=? AND provider=? AND COALESCE(account_email,'')=?`, userID, provider, accountEmail); err != nil {
@@ -122,7 +153,7 @@ func (s *Service) SetAccountCalendars(ctx context.Context, userID, provider, acc
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE calendar_connections SET is_destination = 1
-			 WHERE user_id = ? AND provider = ? AND account_email = ?`,
+			 WHERE user_id = ? AND provider = ? AND COALESCE(account_email,'') = ?`,
 			userID, provider, accountEmail); err != nil {
 			return err
 		}

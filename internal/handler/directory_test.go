@@ -119,9 +119,10 @@ func TestTeamPage_listsMembersAndEventTypes(t *testing.T) {
 	database.Exec(`INSERT INTO teams (id,name,slug) VALUES ('t1','Design','design')`)                                                       //nolint:errcheck
 	database.Exec(`INSERT INTO team_members (id,team_id,user_id) VALUES ('tm1','t1','u2')`)                                                 //nolint:errcheck
 
-	// Team-owned event type.
+	// Include the fixed host alongside the member linked on the roster.
 	slug, etID := seedEventTypeHTTP(t, h, key)
-	database.Exec(`UPDATE event_types SET team_id = 't1' WHERE id = ?`, etID) //nolint:errcheck
+	mustExec(t, database, `INSERT INTO team_members(id,team_id,user_id) SELECT 'tm2','t1',user_id FROM event_types WHERE id = ?`, etID)
+	mustExec(t, database, `UPDATE event_types SET team_id = 't1' WHERE id = ?`, etID)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/team/design", nil)

@@ -4,18 +4,26 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<title>{{.Name}}</title>
+<title>{{.Name}}{{if .CanonicalURL}} — {{.BusinessName}}{{end}}</title>
+{{if .CanonicalURL}}
+<link rel="canonical" href="{{.CanonicalURL}}">
+<meta property="og:url" content="{{.CanonicalURL}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{.BusinessName}}">
+<meta property="og:title" content="{{.Name}}">
+<meta property="og:description" content="{{.DurationLabel}} · {{.BusinessName}}">
+{{end}}
 {{template "demoNoindex" .}}
 {{template "trackingHead" .}}
 {{.HeadHTML}}
 {{/* SAFE (generic.html-templates.security.var-in-script-tag): .I18NJSON is server-built via
-     json.Marshal (HTML-escapes <,>,& by default), same pattern as .DataLayerFields/.QuestionsJSON
+     json.Marshal (HTML-escapes <,>,& by default), same pattern as .DataLayerFields
      below — never raw/attacker-controlled data. */}}
 <script>window.__CALNODE_I18N = {{.I18NJSON}};</script>  <!-- nosemgrep: generic.html-templates.security.var-in-script-tag.var-in-script-tag -->
 {{if .DataLayerEnabled}}
 <script>
   window.dataLayer = window.dataLayer || [];
-  window.__CALNODE_DL = { fields: {{.DataLayerFields}}, questions: {{.QuestionsJSON}} };
+  window.__CALNODE_DL = { fields: {{.DataLayerFields}} };
   function calnodePush(eventName, data) {
     if (!window.__CALNODE_DL) return;
     var out = { event: eventName };
@@ -211,6 +219,13 @@ body {
              .ID is the event type's own intake-question primary key (admin-configured, not
              attacker-controlled at booking time), and Go's html/template context-aware-escapes
              every {{.ID}} below regardless — there is no raw/unescaped output here. */}}
+        {{if .MaxGuests}}
+        <div class="field">
+          <label for="f-guests">{{printf (call .T "guest_emails") .MaxGuests}}</label>
+          <input id="f-guests" name="guests" type="email" multiple autocomplete="off" aria-describedby="guest-hint">
+          <small id="guest-hint">{{call .T "guest_hint"}}</small>
+        </div>
+        {{end}}
         {{if .PhoneChoice}}
         <div class="field">
           <label for="f-phone">{{call .T "phone_call_number"}}</label>
@@ -218,13 +233,13 @@ body {
         </div>
         {{end}}
         {{range .Questions}}
-        <div class="field" data-qid="{{.ID}}" data-required="{{if .Required}}true{{else}}false{{end}}">
-          {{if eq .QType "checkbox"}}
+        <div class="field" data-qid="{{.ID}}" data-revision="{{.Revision}}" data-required="{{if .Required}}true{{else}}false{{end}}">
+          {{if eq .Type "checkbox"}}
           <div class="field-checkbox">
-            <input id="ans-{{.ID}}" name="ans-{{.ID}}" type="checkbox">
+            <input id="ans-{{.ID}}" name="ans-{{.ID}}" type="checkbox" autocomplete="off">
             <label for="ans-{{.ID}}">{{.Label}}{{if .Required}} <span class="required-star">*</span>{{end}}</label>
           </div>
-          {{else if eq .QType "select"}}
+          {{else if eq .Type "select"}}
           <label for="ans-{{.ID}}">{{.Label}}{{if .Required}} <span class="required-star">*</span>{{end}}</label>
           <select id="ans-{{.ID}}" name="ans-{{.ID}}"{{if .Required}} required{{end}}>  <!-- nosemgrep: generic.html-templates.security.unquoted-attribute-var.unquoted-attribute-var -->
             <!-- $.T, not .T: inside the questions range the dot is the question, which has
@@ -239,6 +254,14 @@ body {
           <label for="ans-{{.ID}}">{{.Label}}{{if .Required}} <span class="required-star">*</span>{{end}}</label>
           <textarea id="ans-{{.ID}}" name="ans-{{.ID}}" rows="3"{{if .Required}} required{{end}}></textarea>  <!-- nosemgrep: generic.html-templates.security.unquoted-attribute-var.unquoted-attribute-var -->
           {{end}}
+        </div>
+        {{end}}
+        {{if .CountConversions}}
+        <div class="field">
+          <div class="field-checkbox">
+            <input id="f-count-conversion" type="checkbox" autocomplete="off">
+            <label for="f-count-conversion">{{call .T "count_conversion"}}</label>
+          </div>
         </div>
         {{end}}
         <p id="form-error" class="form-error" role="alert"></p>
@@ -696,6 +719,12 @@ body {
   // Keep attempts in memory only. A network retry of the same form must
   // replay the original booking instead of trying to reserve the slot twice.
   let attempt;
+  for (const input of [$('f-guests'), $('f-email')]) {
+    input?.addEventListener('input', () => {
+      const error = $('form-error');
+      if (error.textContent === t('invalid_guest_list')) error.textContent = '';
+    });
+  }
   $('booking-form').addEventListener('submit', async e => {
     e.preventDefault();
     if (!pickedSlot || $('submit-btn').disabled) return;
@@ -708,6 +737,12 @@ body {
       return;
     }
 
+    const guestField = form.elements.guests;
+    const guests = guestField?.value.trim() ? guestField.value.split(',').map(v => v.trim()) : [];
+    if (guestField && (!guestField.validity.valid || guests.length > {{.MaxGuests}})) {
+      errEl.textContent = t('invalid_guest_list');
+      return;
+    }
     // Collect intake question answers and validate required fields.
     const answers = [];
     const qEls = document.querySelectorAll('[data-qid]');
@@ -729,7 +764,7 @@ body {
         errEl.textContent = t('required_fields_error');
         return;
       }
-      answers.push({ question_id: el.dataset.qid, value });
+      answers.push({ question_id: el.dataset.qid, revision: el.dataset.revision, value });
     }
 
     cardEl.inert = true;
@@ -741,6 +776,8 @@ body {
         start_at: pickedSlot.start,
         name: form.name.value.trim(),
         email: form.email.value.trim(),
+        guests,
+        count_conversion: $('f-count-conversion')?.checked === true,
         phone: form.elements.phone?.value.trim() || "",
         timezone: TZ,
         language: LOCALE,
