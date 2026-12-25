@@ -444,17 +444,34 @@ func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID stri
 	// tight [dateFrom, dateTo] UTC window would miss the booking that blocks it
 	// and the slot would be wrongly offered (then 409 at booking time).
 	// Over-fetching is harmless: the engine only subtracts busy that overlaps.
-	busyFrom := dateFrom.Add(-24 * time.Hour).Format(time.RFC3339)
-	busyTo := dateTo.Add(48 * time.Hour).Format(time.RFC3339)
-	// Count every booking this host attends (primary OR a Group/fixed-host seat) as
-	// busy — join booking_hosts rather than matching bookings.host_id, so a host on
-	// a multi-host call isn't offered an overlapping slot on another event.
+	busyFrom := dateFrom.Add(-24 * time.Hour)
+	busyTo := dateTo.Add(48 * time.Hour)
+	fromUTC, toUTC := busyFrom.Format(time.RFC3339), busyTo.Format(time.RFC3339)
+	// Match hostBusy at confirmation time, including non-primary attendees,
+	// shared calendar destinations and reservations made through Raven. Only
+	// time intervals cross the workspace boundary, never booking metadata.
 	busyRows, err := h.db.QueryContext(ctx, `
+		WITH hosts(id) AS (
+			SELECT ?1
+			UNION
+			SELECT destination.user_id FROM connection_calendars checked
+			JOIN connection_calendars destination
+			  ON destination.provider = checked.provider
+			 AND destination.account_email = checked.account_email
+			 AND destination.calendar_id = checked.calendar_id
+			WHERE checked.user_id = ?1 AND checked.check_conflicts = 1
+			  AND destination.is_destination = 1
+		)
 		SELECT b.start_at, b.end_at FROM bookings b
 		JOIN booking_hosts bh ON bh.booking_id = b.id
-		WHERE bh.user_id = ? AND b.status != 'cancelled'
-		  AND b.start_at >= ? AND b.start_at < ?`,
-		userID, busyFrom, busyTo)
+		WHERE bh.user_id IN (SELECT id FROM hosts) AND b.status != 'cancelled'
+		  AND julianday(b.end_at) > julianday(?2) AND julianday(b.start_at) < julianday(?3)
+		UNION
+		SELECT i.start_at, i.end_at FROM raven_capacity_items i
+		JOIN raven_capacity_keys k ON k.item_id = i.id
+		WHERE k.capacity_key IN (SELECT 'person:' || id FROM hosts)
+		  AND julianday(i.end_at) > julianday(?2) AND julianday(i.start_at) < julianday(?3)`,
+		userID, fromUTC, toUTC)
 	if err != nil {
 		return slots.HostAvailability{}, false, err
 	}
@@ -484,7 +501,7 @@ func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID stri
 	// only while we believe a Google event still exists (it's cleared on a successful
 	// cancel, inline or via the reconciler), so this targets exactly our own events.
 	// Materialise fully before the free/busy call (single-connection pool).
-	ownEvents, err := h.ownCalendarEvents(ctx, userID, busyFrom, busyTo)
+	ownEvents, err := h.ownCalendarEvents(ctx, userID, fromUTC, toUTC)
 	if err != nil {
 		return slots.HostAvailability{}, false, err
 	}
@@ -495,7 +512,7 @@ func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID stri
 	// and rejects these slots at commit time).
 	degraded := false
 	if gc := h.getCal(); gc != nil {
-		if gcalBusy, err := gc.FreeBusy(ctx, userID, dateFrom, dateTo.Add(24*time.Hour)); err != nil {
+		if gcalBusy, err := gc.FreeBusy(ctx, userID, busyFrom, busyTo); err != nil {
 			h.logger.ErrorContext(ctx, "slots: gcal freebusy", "error", err, "host", userID)
 			degraded = true
 		} else {
@@ -507,11 +524,13 @@ func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID stri
 }
 
 func (h *Handler) ownCalendarEvents(ctx context.Context, userID, from, to string) ([]slots.Interval, error) {
+	// The booking recheck uses a narrower window than listing. Compare instants
+	// so an offset timestamp is subtracted consistently in both windows.
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT b.start_at, b.end_at FROM bookings b
 		JOIN booking_hosts bh ON bh.booking_id = b.id
 		WHERE bh.user_id = ? AND COALESCE(bh.external_event_id, '') != ''
-		  AND b.start_at < ? AND b.end_at > ?`, userID, to, from)
+		  AND julianday(b.start_at) < julianday(?) AND julianday(b.end_at) > julianday(?)`, userID, to, from)
 	if err != nil {
 		return nil, err
 	}
