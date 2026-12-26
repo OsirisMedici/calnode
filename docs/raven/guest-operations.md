@@ -5,7 +5,7 @@ One self-hosted Calnode instance can serve several public sites while sharing th
 ## Prepare a binding
 
 1. Set the private identity origin in `BASE_URL`. Keep OAuth callbacks and administrator traffic there. `PUBLIC_BASE_URL` supplies the default origin for events outside a client site.
-2. Create the host, availability, team membership and event in the existing editor. Choose an active, free, fixed-host event for Raven. Set notice, horizon, duration, start interval and both buffers. Confirm the owner and every assigned host belong to the selected team. Smaller display order values appear first.
+2. Create the host, availability, team membership and event in the existing editor. Choose an active, free event for Raven with a fixed host, a round-robin rotation or a collective team. Set notice, horizon, duration, start interval and both buffers. Confirm the owner and every assigned host belong to the selected team. Smaller display order values appear first.
 3. Obtain the actual IDs from the authenticated event, user and team APIs. Each public name is paired with an ID. A handle or slug reused by another record does not inherit the original site's permission.
 4. Configure `CALNODE_GUEST_SITES` as a JSON array. This example uses synthetic origins and IDs. Keep credential material out of this setting.
 
@@ -48,7 +48,13 @@ Optional conversion counting uses an unchecked choice on free guest forms. Enabl
 
 ## Publication and recovery
 
-Raven's restricted service credential reads the private ordered booking feed. Host credentials remain separate for staff bookings. Sending an explicit publication request verifies the origin, guest limit, host, timing, event identity and consent policy. An ordinary feed read cannot claim an event. Published fixed events reject changes that would silently move a client's reservations to a different host or event. Stop offering the event before changing a binding. Unpublishing stops new bookings only. Guests can still move and cancel, and those changes still need to reach Raven. Archiving an event also stops moves.
+Raven's restricted service credential reads the private ordered booking feed. Host credentials remain separate for staff bookings. Sending an explicit publication request verifies the origin, guest limit, host, timing, event identity and consent policy. An ordinary feed read cannot claim an event. Published fixed events reject changes that would silently move a client's reservations to a different host or event. Stop offering the event before changing a binding.
+
+A team event also records who may take its bookings. Raven names everyone when it shares the page, and the page is confirmed only when the event has exactly those people. The list then limits both the event's hosts and any reassignment, so Raven can always place a booking. To add someone, share the calendar from Raven with the new person first, then add them to the event and share again. People who leave stay on the list so their remaining bookings still sync. Archived members receive no new bookings. Someone restored later receives none either until Raven shares the page with them.
+
+To let the owner of a team event leave, transfer the event to a teammate, then remove the owner from its hosts. Colleagues can keep their upcoming bookings during the transfer.
+
+Unpublishing stops new bookings only. Guests can still move and cancel, and those changes still need to reach Raven.
 
 Keep the original provider account and destination calendar selected during recovery. If a calendar create response was lost, verify the recorded account, booking reference, host, event and original time before adopting an existing event. Never create a replacement while handling a cancellation. A changed destination or unverified legacy event requires review. When a host is replaced, their old event is deleted before they can return to that booking. If their account has been disconnected, Calnode cannot delete it. The event stays on that calendar and no longer blocks a return or removing the member.
 

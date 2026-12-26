@@ -20,7 +20,9 @@ type EventHost struct {
 }
 
 // resolveEventTypeHosts returns an event type's active (non-archived) hosts.
-// Archived members are skipped so they're never offered or assigned.
+// Archived members are skipped so they're never offered or assigned. On a page
+// shared by Raven, so is anyone outside the team it last agreed to, such as a member
+// who was archived at the time and has since been restored.
 func (h *Handler) resolveEventTypeHosts(ctx context.Context, eventTypeID string) ([]EventHost, error) {
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT eth.user_id,
@@ -30,6 +32,8 @@ func (h *Handler) resolveEventTypeHosts(ctx context.Context, eventTypeID string)
 		JOIN event_types et ON et.id=eth.event_type_id
 		JOIN users u ON u.id = eth.user_id
 		WHERE eth.event_type_id = ? AND u.archived_at IS NULL
+		  AND (NOT EXISTS (SELECT 1 FROM raven_page_hosts p WHERE p.event_type_id=eth.event_type_id)
+		    OR EXISTS (SELECT 1 FROM raven_page_hosts p WHERE p.event_type_id=eth.event_type_id AND p.host_id=eth.user_id AND p.offered=1))
 		ORDER BY eth.priority ASC, eth.user_id ASC`, eventTypeID)
 	if err != nil {
 		return nil, err
@@ -219,7 +223,20 @@ func (h *Handler) SetEventTypeHosts(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, 500, "internal error")
 		return
 	}
-	if fixed != "" && (len(req.Hosts) != 1 || req.Hosts[0].UserID != fixed || req.Hosts[0].Role != "required") {
+	roles := make(map[string]string, len(req.Hosts))
+	for _, hh := range req.Hosts {
+		roles[hh.UserID] = hh.Role
+	}
+	isTeam, allowed, err := ravenTeamAllows(r.Context(), tx, etID, roles)
+	if err != nil {
+		h.writeError(w, 500, "internal error")
+		return
+	}
+	if isTeam && !allowed {
+		h.writeError(w, http.StatusConflict, "Add new people to this calendar in Raven and share its link again first. Everyone on it must share the same role.")
+		return
+	}
+	if !isTeam && fixed != "" && (len(req.Hosts) != 1 || req.Hosts[0].UserID != fixed || req.Hosts[0].Role != "required") {
 		h.writeError(w, http.StatusConflict, "This Raven calendar has a fixed host. Duplicate it for a different host.")
 		return
 	}
