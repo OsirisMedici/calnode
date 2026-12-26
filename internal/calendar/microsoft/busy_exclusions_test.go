@@ -46,3 +46,18 @@ func TestMalformedBusyEventFailsClosed(t *testing.T) {
 		t.Fatal("malformed provider event opened busy time")
 	}
 }
+
+func TestFreeBusyReportsRevokedLogin(t *testing.T) {
+	c := newTestClient(t)
+	connect(t, c, "host")
+	status := http.StatusUnauthorized
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+	defer server.Close()
+	c.apiBase = server.URL
+	for _, want := range []bool{true, false} {
+		if _, err := c.FreeBusy(context.Background(), "host", time.Now(), time.Now().Add(time.Hour)); err == nil || calendar.IsReauthErr(err) != want {
+			t.Errorf("status %d: reconnect=%v, want %v (%v)", status, calendar.IsReauthErr(err), want, err)
+		}
+		status = http.StatusInternalServerError
+	}
+}

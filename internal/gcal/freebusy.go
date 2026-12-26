@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/slots"
 )
 
@@ -70,6 +71,9 @@ func (c *Client) freeBusyForConn(ctx context.Context, conn fbConn, from, to time
 		return nil, fmt.Errorf("gcal: freeBusy call: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("gcal: freeBusy: %w", calendar.ErrReauthRequired)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("gcal: freeBusy status %d", resp.StatusCode)
 	}

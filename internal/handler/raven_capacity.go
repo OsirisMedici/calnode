@@ -160,6 +160,8 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	busyByHost := map[string][]slots.Interval{}
+	// Name everyone who has to reconnect, not just whoever was checked first.
+	var reconnect []string
 	for host, window := range ranges {
 		var count int
 		if h.db.QueryRowContext(r.Context(), "SELECT count(*) FROM users WHERE id=? AND archived_at IS NULL", host).Scan(&count) != nil || count != 1 {
@@ -173,12 +175,20 @@ func (h *Handler) RavenAvailability(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			busy, err := cal.FreeBusyExcluding(r.Context(), host, window.start, window.end, owned)
+			if calendar.IsReauthErr(err) {
+				reconnect = append(reconnect, host)
+				continue
+			}
 			if err != nil {
 				h.writeError(w, 503, "provider availability unavailable")
 				return
 			}
 			busyByHost[host] = busy
 		}
+	}
+	if len(reconnect) > 0 {
+		h.writeReconnect(w, "provider availability unavailable", reconnect)
+		return
 	}
 	for _, command := range input.Candidates {
 		command.DryRun = true
@@ -261,6 +271,10 @@ func (h *Handler) RavenCapacity(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				busy, err := cal.FreeBusyExcluding(r.Context(), host, item.Start, item.End, owned)
+				if calendar.IsReauthErr(err) {
+					h.writeReconnect(w, "provider availability unavailable", []string{host})
+					return
+				}
 				if err != nil {
 					h.writeError(w, 503, "provider availability unavailable")
 					return

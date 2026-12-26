@@ -143,6 +143,9 @@ func (c *Client) calendarViewExcluding(ctx context.Context, hc *http.Client, bas
 		if resp.StatusCode != http.StatusOK {
 			msg := graphErrBody(resp)
 			resp.Body.Close() // #nosec G104 -- already returning a more specific error; nothing actionable on close error
+			if resp.StatusCode == http.StatusUnauthorized {
+				return nil, fmt.Errorf("microsoft: calendarView: %w", calendar.ErrReauthRequired)
+			}
 			return nil, fmt.Errorf("microsoft: calendarView status %d: %s", resp.StatusCode, msg)
 		}
 		derr := json.NewDecoder(resp.Body).Decode(&cv)
