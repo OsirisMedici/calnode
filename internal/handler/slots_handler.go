@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/calnode/calnode/internal/booking"
+	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/slots"
 )
 
@@ -46,6 +47,9 @@ type slotsResult struct {
 	// without this flag the page would offer times it cannot sell. Surfaces
 	// render t('calendar_degraded_notice') when set.
 	Degraded bool
+	// Reconnect lists the hosts behind Degraded whose calendar sign-in expired.
+	// Internal: only an authenticated caller may be told (see GetSlots).
+	Reconnect []string
 }
 
 // Sentinel errors from computeSlots, so non-HTTP callers (the MCP tools) can map
@@ -86,6 +90,9 @@ func (h *Handler) GetSlots(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if _, ok := userFromContext(r.Context()); !ok {
+		res.Reconnect = nil
+	}
 	h.writeSlots(w, res)
 }
 
@@ -100,6 +107,10 @@ func (h *Handler) writeSlots(w http.ResponseWriter, res slotsResult) {
 	// `taken` and `min_notice` above).
 	if res.Degraded {
 		body["degraded"] = true
+	}
+	if len(res.Reconnect) > 0 {
+		body["code"] = reconnectCode
+		body["reconnect_hosts"] = res.Reconnect
 	}
 	// Absent rather than empty when the event type has not opted in, so a client can
 	// tell "this event type does not show taken times" from "none are taken today".
@@ -253,20 +264,20 @@ func (h *Handler) computeEventSlots(ctx context.Context, et *bookableEventType, 
 	// serialize on the single-connection pool (fast) — only the network overlaps.
 	hostAvails := make([]slots.HostAvailability, len(pool))
 	errsByHost := make([]error, len(pool))
-	degradedByHost := make([]bool, len(pool))
+	uncheckedByHost := make([]error, len(pool))
 	var wg sync.WaitGroup
 	for i, ph := range pool {
 		wg.Add(1)
 		go func(i int, ph poolHost) {
 			defer wg.Done()
-			ha, degraded, err := h.hostAvailabilityExcept(ctx, ph.id, et, dateFrom, dateTo, want.Move)
+			ha, unchecked, err := h.hostAvailabilityExcept(ctx, ph.id, et, dateFrom, dateTo, want.Move)
 			if err != nil {
 				errsByHost[i] = err
 				return
 			}
 			ha.Role = ph.role
 			hostAvails[i] = ha
-			degradedByHost[i] = degraded
+			uncheckedByHost[i] = unchecked
 		}(i, ph)
 	}
 	wg.Wait()
@@ -276,8 +287,12 @@ func (h *Handler) computeEventSlots(ctx context.Context, et *bookableEventType, 
 		}
 	}
 	degraded := false
-	for _, d := range degradedByHost {
-		degraded = degraded || d
+	var reconnect []string
+	for i, err := range uncheckedByHost {
+		degraded = degraded || err != nil
+		if calendar.IsReauthErr(err) {
+			reconnect = append(reconnect, pool[i].id)
+		}
 	}
 
 	if want.Move != nil && degraded {
@@ -356,6 +371,7 @@ func (h *Handler) computeEventSlots(ctx context.Context, et *bookableEventType, 
 		Hosts:      display,
 		ShowsTaken: showsTaken,
 		Degraded:   degraded,
+		Reconnect:  reconnect,
 	}
 	if want.NoticeGap {
 		res.MinNoticeMinutes = et.MinNoticeMinutes
@@ -514,17 +530,18 @@ func (h *Handler) loadHostSchedule(ctx context.Context, userID, eventTypeID stri
 // hostAvailability loads one host's timezone, availability rules, overrides, and
 // busy intervals (DB bookings + Google Calendar free/busy) for the date range.
 func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID string, dateFrom, dateTo time.Time) (slots.HostAvailability, bool, error) {
-	return h.hostAvailabilityExcept(ctx, userID, &bookableEventType{ID: eventTypeID}, dateFrom, dateTo, nil)
+	ha, unchecked, err := h.hostAvailabilityExcept(ctx, userID, &bookableEventType{ID: eventTypeID}, dateFrom, dateTo, nil)
+	return ha, unchecked != nil, err
 }
 
-func (h *Handler) hostAvailabilityExcept(ctx context.Context, userID string, et *bookableEventType, dateFrom, dateTo time.Time, move *booking.Booking) (slots.HostAvailability, bool, error) {
+func (h *Handler) hostAvailabilityExcept(ctx context.Context, userID string, et *bookableEventType, dateFrom, dateTo time.Time, move *booking.Booking) (ha slots.HostAvailability, unchecked, err error) {
 	var excludeBookingID string
 	if move != nil {
 		excludeBookingID = move.ID
 	}
 	hostLoc, rules, overrides, err := h.loadHostSchedule(ctx, userID, et.ID)
 	if err != nil {
-		return slots.HostAvailability{}, false, err
+		return slots.HostAvailability{}, nil, err
 	}
 
 	// Widen the busy window by a day on each side. Slots are generated for
@@ -564,7 +581,7 @@ func (h *Handler) hostAvailabilityExcept(ctx context.Context, userID string, et 
 		  AND julianday(i.end_at) > julianday(?2) AND julianday(i.start_at) < julianday(?3)`,
 		userID, fromUTC, toUTC, excludeBookingID)
 	if err != nil {
-		return slots.HostAvailability{}, false, err
+		return slots.HostAvailability{}, nil, err
 	}
 	defer busyRows.Close()
 	var busy []slots.Interval
@@ -572,12 +589,12 @@ func (h *Handler) hostAvailabilityExcept(ctx context.Context, userID string, et 
 		var startStr, endStr string
 		var before, after int
 		if err := busyRows.Scan(&startStr, &endStr, &before, &after); err != nil {
-			return slots.HostAvailability{}, false, err
+			return slots.HostAvailability{}, nil, err
 		}
 		s, err1 := time.Parse(time.RFC3339Nano, startStr)
 		e, err2 := time.Parse(time.RFC3339Nano, endStr)
 		if err1 != nil || err2 != nil || !validTimingPolicy(nil, &before, &after) {
-			return slots.HostAvailability{}, false, errSlotUnavailable
+			return slots.HostAvailability{}, nil, errSlotUnavailable
 		}
 		// Native rows store raw instants. Raven reservations already include
 		// their margins, so those rows contribute zero extra minutes here.
@@ -587,7 +604,7 @@ func (h *Handler) hostAvailabilityExcept(ctx context.Context, userID string, et 
 		})
 	}
 	if err := busyRows.Err(); err != nil {
-		return slots.HostAvailability{}, false, err
+		return slots.HostAvailability{}, nil, err
 	}
 
 	if move != nil {
@@ -595,28 +612,27 @@ func (h *Handler) hostAvailabilityExcept(ctx context.Context, userID string, et 
 		// Only the matching provider event can be safely ignored.
 		external, err := h.guestMoveProviderBusy(ctx, userID, move, busyFrom, busyTo)
 		if err != nil {
-			return slots.HostAvailability{}, false, err
+			return slots.HostAvailability{}, nil, err
 		}
-		return slots.HostAvailability{HostID: userID, Location: hostLoc, Rules: rules, Overrides: overrides, Busy: append(busy, external...)}, false, nil
+		return slots.HostAvailability{HostID: userID, Location: hostLoc, Rules: rules, Overrides: overrides, Busy: append(busy, external...)}, nil, nil
 	}
 
 	// A cancelled provider event can overlap a separate conflict. Exclude
 	// by identity before the provider merges busy periods, never by time.
-	degraded := false
 	if gc := h.getCal(); gc != nil {
 		refs, err := h.bookingExclusions(ctx, userID, busyFrom, busyTo, "")
 		if err != nil {
-			return slots.HostAvailability{}, false, err
+			return slots.HostAvailability{}, nil, err
 		}
 		if external, err := gc.FreeBusyExcluding(ctx, userID, busyFrom, busyTo, refs); err != nil {
 			h.logger.ErrorContext(ctx, "slots: calendar freebusy", "error", err, "host", userID)
-			degraded = true
+			unchecked = err
 		} else {
 			busy = append(busy, external...)
 		}
 	}
 
-	return slots.HostAvailability{HostID: userID, Location: hostLoc, Rules: rules, Overrides: overrides, Busy: busy}, degraded, nil
+	return slots.HostAvailability{HostID: userID, Location: hostLoc, Rules: rules, Overrides: overrides, Busy: busy}, unchecked, nil
 }
 
 // calendarDate represents a wall-clock date using the UTC-midnight convention

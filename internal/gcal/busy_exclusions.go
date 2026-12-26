@@ -111,6 +111,9 @@ func (c *Client) eventBusy(ctx context.Context, hc *http.Client, calendarID stri
 			if closeErr := resp.Body.Close(); closeErr != nil {
 				return nil, fmt.Errorf("gcal: event availability status %d, close response: %w", resp.StatusCode, closeErr)
 			}
+			if resp.StatusCode == http.StatusUnauthorized {
+				return nil, fmt.Errorf("gcal: event availability: %w", calendar.ErrReauthRequired)
+			}
 			return nil, fmt.Errorf("gcal: event availability status %d", resp.StatusCode)
 		}
 		var data struct {

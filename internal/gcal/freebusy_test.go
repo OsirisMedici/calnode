@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/calnode/calnode/internal/calendar"
 	"golang.org/x/oauth2"
 )
 
@@ -196,5 +197,31 @@ func TestFreeBusy_rejectsIncompleteCalendarResponse(t *testing.T) {
 				t.Fatal("expected calendar check failure")
 			}
 		})
+	}
+}
+
+// Google rejects a revoked login's access token before Calnode's stored expiry.
+// That needs a person to sign in again, unlike an outage that clears by itself.
+func TestFreeBusyReportsRevokedLogin(t *testing.T) {
+	status := http.StatusUnauthorized
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+	defer srv.Close()
+	c := newTestClient(t)
+	c.apiBase = srv.URL
+	saveAndConnectClient(t, c, "user-1", "primary", "token")
+	start := time.Now()
+	owned := []calendar.EventExclusion{{Provider: "google", CalendarID: "primary", EventID: "owned", Start: start, End: start.Add(time.Hour)}}
+	for _, tc := range []struct {
+		status int
+		reauth bool
+	}{{http.StatusUnauthorized, true}, {http.StatusForbidden, false}, {http.StatusInternalServerError, false}} {
+		status = tc.status
+		_, whole := c.FreeBusy(context.Background(), "user-1", start, start.Add(time.Hour))
+		_, each := c.FreeBusyExcluding(context.Background(), "user-1", start, start.Add(time.Hour), owned)
+		for _, err := range []error{whole, each} {
+			if err == nil || calendar.IsReauthErr(err) != tc.reauth {
+				t.Errorf("status %d: reconnect=%v, want %v (%v)", tc.status, calendar.IsReauthErr(err), tc.reauth, err)
+			}
+		}
 	}
 }
