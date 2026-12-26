@@ -149,6 +149,10 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusConflict, "This Raven calendar has a fixed host. Cancel the appointment before changing calendars.")
 		return
 	}
+	if errors.Is(err, booking.ErrPageHost) {
+		h.writeError(w, http.StatusConflict, "Add this person to the calendar in Raven and share its link again before giving them the booking.")
+		return
+	}
 	if errors.Is(err, booking.ErrSeatChanged) {
 		h.writeError(w, http.StatusConflict, "booking or access changed; reload before reassigning")
 		return

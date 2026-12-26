@@ -1025,7 +1025,7 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 			args...)
 		if err != nil {
 			if strings.Contains(err.Error(), "raven_fixed_page") {
-				h.writeError(w, http.StatusConflict, "This Raven calendar has a fixed host, duration, URL and free booking policy. Duplicate it to change these settings.")
+				h.writeError(w, http.StatusConflict, "This Raven calendar keeps the owner, host assignment, duration, URL and free booking policy it was published with. Duplicate it to change these settings.")
 				return
 			}
 			if db.IsUniqueViolation(err) {

@@ -134,6 +134,8 @@ func (h *Handler) displayHosts(ctx context.Context, etID, mode string) []hostDis
 		SELECT u.name, COALESCE(u.avatar_url, '')
 		FROM event_type_hosts eth JOIN users u ON u.id = eth.user_id
 		WHERE eth.event_type_id = ? AND eth.role = ? AND u.archived_at IS NULL
+		  AND (NOT EXISTS (SELECT 1 FROM raven_page_hosts p WHERE p.event_type_id=eth.event_type_id)
+		    OR EXISTS (SELECT 1 FROM raven_page_hosts p WHERE p.event_type_id=eth.event_type_id AND p.host_id=eth.user_id AND p.offered=1))
 		ORDER BY eth.priority ASC, u.name ASC`, etID, role)
 	if err != nil {
 		h.logger.ErrorContext(ctx, "book page: display hosts", "error", err)

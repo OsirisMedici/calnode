@@ -651,6 +651,9 @@ func (s *Service) ReassignHost(ctx context.Context, bookingID, newHostID string)
 
 var ErrFixedPage = errors.New("booking: a published Raven calendar has a fixed host")
 
+// ErrPageHost protects a published team calendar from a host Raven cannot sync.
+var ErrPageHost = errors.New("booking: host is not on the published Raven calendar")
+
 // ErrHostCleanupPending keeps the pinned account of an old event until that
 // event is deleted. The host can return to the booking after that.
 var ErrHostCleanupPending = errors.New("booking: previous host event cleanup is pending")
@@ -702,7 +705,17 @@ func (s *Service) ReassignSeat(ctx context.Context, bookingID string, change Sea
 		return nil, err
 	}
 	if fixed && fromHostID != newHostID {
-		return nil, ErrFixedPage
+		var team, listed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM raven_page_hosts WHERE event_type_id=?1),
+			EXISTS(SELECT 1 FROM raven_page_hosts WHERE event_type_id=?1 AND host_id=?2 AND offered=1)`, b.EventTypeID, newHostID).Scan(&team, &listed); err != nil {
+			return nil, err
+		}
+		if !team {
+			return nil, ErrFixedPage
+		}
+		if !listed {
+			return nil, ErrPageHost
+		}
 	}
 	primary := fromHostID == b.HostID
 	if !primary {
