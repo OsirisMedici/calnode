@@ -4,29 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<title>{{call .T "manage_booking_title"}} — {{.EventTypeName}}</title>
+<title>{{call .T "manage_booking_title"}}</title>
+<meta name="robots" content="noindex,nofollow,nosnippet">
+<meta name="referrer" content="no-referrer">
 {{template "demoNoindex" .}}
-{{template "trackingHead" .}}
-{{.HeadHTML}}
 {{/* SAFE (generic.html-templates.security.var-in-script-tag): .I18NJSON is server-built via
-     json.Marshal (HTML-escapes <,>,& by default), same pattern as .DataLayerFields below —
+     json.Marshal (HTML-escapes <,>,& by default),
      never raw/attacker-controlled data. */}}
 <script>window.__CALNODE_I18N = {{.I18NJSON}};</script>  <!-- nosemgrep: generic.html-templates.security.var-in-script-tag.var-in-script-tag -->
-{{if .DataLayerEnabled}}
-<script>
-  window.dataLayer = window.dataLayer || [];
-  window.__CALNODE_DL = { fields: {{.DataLayerFields}} };
-  function calnodePush(eventName, data) {
-    if (!window.__CALNODE_DL) return;
-    var out = { event: eventName };
-    (window.__CALNODE_DL.fields || []).forEach(function (k) {
-      var v = data[k];
-      if (v !== undefined && v !== null && v !== '') out[k] = v;
-    });
-    (window.dataLayer = window.dataLayer || []).push(out);
-  }
-</script>
-{{end}}
 <link rel="stylesheet" href="/booking.css?v={{.CSSVersion}}">
 <style>
 /* Page chrome + manage-specific views (booking details, reschedule confirm, state
@@ -249,7 +234,6 @@ body {
 {{end}}
 
 {{template "legalFooter" .}}
-{{template "consentBanner" .}}
 
 {{if not .TokenInvalid}}{{if ne .Status "cancelled"}}
 <!-- Shared booking-calendar logic (booking-logic.js), inlined ahead of the page script -->
@@ -262,7 +246,6 @@ body {
   'use strict';
 
   const TOKEN       = {{.Token}};
-  const SLUG        = {{.EventTypeSlug}};
   const MAX_DAYS    = {{.MaxFutureDays}};
   const CURRENT_ISO = {{.CurrentStartISO}};
   const ORG_TZ      = {{.OrganizerTZ}};
@@ -328,6 +311,18 @@ body {
   const DOW_LABELS = BookingLogic.dowLabels(LOCALE);
   function dowIndex(date) { return BookingLogic.dowIndex(date); } // 0 = Monday
 
+  // The receipt identifies the booking and its assigned hosts. Keep it
+  // out of query strings and the public, cross-origin slot endpoint.
+  async function moveSlots(from, to) {
+    const response = await fetch('/manage/slots', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      referrerPolicy: 'no-referrer', cache: 'no-store',
+      body: JSON.stringify({ token: TOKEN, from, to, tz: TZ }),
+    });
+    if (!response.ok) throw new Error(response.status);
+    return response.json();
+  }
+
   // A slow month/day response must never replace a newer selection.
   let monthRequest = 0, dayRequest = 0;
   $('retry-month').addEventListener('click', () => loadMonthAvailability(navYear, navMonth));
@@ -343,9 +338,7 @@ body {
     const lastDay = new Date(y, m + 1, 0).getDate();
     const to = toDateStr(y, m, lastDay);
     try {
-      const r = await fetch(`/v1/event-types/${SLUG}/slots?from=${from}&to=${to}&dates=visitor&tz=${encodeURIComponent(TZ)}`);
-      if (!r.ok) throw new Error(r.status);
-      const data = await r.json();
+      const data = await moveSlots(from, to);
       if (request !== monthRequest) return;
       // Cache the month's slots grouped by the SELECTED-timezone day (BookingLogic — tested,
       // tz-correct), excluding the current booking's slot; availableDates = the keys.
@@ -361,7 +354,7 @@ body {
       availableDates = new Set(Object.keys(slotsByDay));
       // Days the minimum-notice policy took starts away from. Already in the selected
       // timezone server-side, so these keys line up with slotsByDay's. A reschedule goes
-      // through the same /slots endpoint, so the same policy hides the same times.
+      // through the same slot engine as new bookings.
       noticeDates = new Set((data.min_notice && data.min_notice.dates) || []);
       if (data.degraded) slotsDegraded = true;
     } catch {
@@ -524,9 +517,7 @@ body {
     // Fallback (clicked before the month load finished): fetch just this day.
     list.innerHTML = `<p class="hint">${t('loading')}</p>`;
     try {
-      const r = await fetch(`/v1/event-types/${SLUG}/slots?from=${ds}&to=${ds}&dates=visitor&tz=${encodeURIComponent(TZ)}`);
-      if (!r.ok) throw new Error(r.status);
-      const data = await r.json();
+      const data = await moveSlots(ds, ds);
       if (request !== dayRequest) return;
       ((data.min_notice && data.min_notice.dates) || []).forEach(k => noticeDates.add(k));
       if (data.degraded) slotsDegraded = true;
@@ -611,6 +602,7 @@ body {
         errEl.textContent = data.error || t('reschedule_failed_error');
         btn.disabled = false; btn.textContent = t('confirm_reschedule'); return;
       }
+      await r.text().catch(() => {});
       $('success-new-time').textContent = fmtDatetime(pickedSlot.start) + ' · ' + TZ;
       const path = r.headers.get('X-Calnode-Manage') || '';
       if (/^\/manage\/[a-f0-9]{64}$/.test(path)) {
@@ -620,17 +612,6 @@ body {
         history.replaceState(null, '', path);
       }
       showView('success-reschedule-view');
-      if (window.__CALNODE_DL && typeof calnodePush === 'function') {
-        calnodePush('calnode_booking_rescheduled', {
-          booking_id: {{.BookingID}},
-          event_type_slug: SLUG,
-          event_type_name: {{.EventTypeName}},
-          status: 'confirmed',
-          start_at: pickedSlot.start,
-          host_name: {{.HostName}},
-          attendee_timezone: TZ,
-        });
-      }
     } catch {
       errEl.textContent = t('network_error');
       btn.disabled = false; btn.textContent = t('confirm_reschedule');
@@ -658,18 +639,8 @@ body {
         errEl.textContent = data.error || t('cancellation_failed_error');
         btn.disabled = false; btn.textContent = t('yes_cancel_booking'); return;
       }
+      await r.text().catch(() => {});
       showView('success-cancel-view');
-      if (window.__CALNODE_DL && typeof calnodePush === 'function') {
-        calnodePush('calnode_booking_cancelled', {
-          booking_id: {{.BookingID}},
-          event_type_slug: SLUG,
-          event_type_name: {{.EventTypeName}},
-          status: 'cancelled',
-          start_at: {{.CurrentStartISO}},
-          host_name: {{.HostName}},
-          attendee_timezone: TZ,
-        });
-      }
     } catch {
       errEl.textContent = t('network_error');
       btn.disabled = false; btn.textContent = t('yes_cancel_booking');

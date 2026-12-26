@@ -189,12 +189,12 @@ func TestBookingCalendarBuffersMatchSlots(t *testing.T) {
 		before, after, busyOffset int
 		wantFree                  bool
 	}{
-		{"before_blocks_later_event", 15, 0, 30, false},
-		{"after_blocks_earlier_event", 0, 30, -45, false},
-		{"before_allows_earlier_event", 15, 0, -30, true},
-		{"after_allows_later_event", 0, 30, 45, true},
-		{"before_touching_boundary", 15, 0, 45, true},
-		{"after_touching_boundary", 0, 30, -60, true},
+		{"after_blocks_later_event", 0, 15, 30, false},
+		{"before_blocks_earlier_event", 30, 0, -45, false},
+		{"after_allows_earlier_event", 0, 15, -30, true},
+		{"before_allows_later_event", 30, 0, 45, true},
+		{"after_touching_boundary", 0, 15, 45, true},
+		{"before_touching_boundary", 30, 0, -60, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, database, key, owner := setupWorkspaceWithDB(t)
@@ -247,10 +247,9 @@ func TestBookingCalendarCancelledOwnEvent(t *testing.T) {
 			svc.Register(&conflictCalendar{name: "google", busy: map[string][]slots.Interval{owner: {{Start: start.Add(-time.Hour), End: busyEnd}}}})
 			h.SetCalendar(svc)
 			rec := calendarCheckRequest(h, slug, bookingStart)
-			want := http.StatusCreated
-			if otherEvent {
-				want = http.StatusConflict
-			}
+			// Aggregate busy time cannot establish that the cancellation
+			// is the only event in this window. Wait for removal.
+			want := http.StatusConflict
 			if rec.Code != want {
 				t.Fatalf("status %d, want %d: %s", rec.Code, want, rec.Body)
 			}

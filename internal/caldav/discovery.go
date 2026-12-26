@@ -11,8 +11,9 @@ import (
 
 // discoveredCalendar is one VEVENT-capable collection found on the server.
 type discoveredCalendar struct {
-	URL  string // absolute collection URL
-	Name string // displayname, or the last path segment when the server sends none
+	ReadOnly bool
+	URL      string // absolute collection URL
+	Name     string // displayname, or the last path segment when the server sends none
 }
 
 // Preset server base URLs for the well-known CalDAV providers, so the UI can offer a simple
@@ -33,7 +34,7 @@ const (
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-home-set/></D:prop></D:propfind>`
 
 	propCalendarCollections = `<?xml version="1.0" encoding="utf-8"?>
-<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:resourcetype/><D:displayname/><C:supported-calendar-component-set/></D:prop></D:propfind>`
+<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:resourcetype/><D:displayname/><D:current-user-privilege-set/><C:supported-calendar-component-set/></D:prop></D:propfind>`
 )
 
 // Connect validates the given CalDAV credentials by discovering the user's calendar
@@ -54,6 +55,9 @@ func (c *Client) Connect(ctx context.Context, userID, serverURL, username, passw
 		return "", "", err
 	}
 	calURL = preferDefault(cals)
+	if calURL == "" {
+		return "", "", fmt.Errorf("caldav: no writable calendar found on the server")
+	}
 	accountEmail = strings.ToLower(username)
 	if err := c.saveConnection(ctx, userID, accountEmail, password, calURL, home); err != nil {
 		return "", "", err
@@ -68,8 +72,14 @@ func (c *Client) Connect(ctx context.Context, userID, serverURL, username, passw
 // literally named/pathed "calendar" wins when present, else the first one. Discovery
 // guarantees at least one entry.
 func preferDefault(cals []discoveredCalendar) string {
-	first := cals[0].URL
+	first := ""
 	for _, cal := range cals {
+		if cal.ReadOnly {
+			continue
+		}
+		if first == "" {
+			first = cal.URL
+		}
 		if strings.EqualFold(cal.Name, "Calendar") || strings.Contains(strings.ToLower(cal.URL), "/calendar") {
 			return cal.URL
 		}
@@ -123,7 +133,7 @@ func (c *Client) discoverCalendars(ctx context.Context, serverURL, username, pas
 				name = "Calendar"
 			}
 		}
-		cals = append(cals, discoveredCalendar{URL: u, Name: name})
+		cals = append(cals, discoveredCalendar{URL: u, Name: name, ReadOnly: !p.writable()})
 	}
 	if len(cals) == 0 {
 		_ = base

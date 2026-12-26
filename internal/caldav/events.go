@@ -18,7 +18,15 @@ import (
 // returned joinURL is always empty. The returned eventID is the absolute resource URL, which
 // UpdateEvent/CancelEvent use directly. Returns ("","",nil) if the user has no destination.
 func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.CreateEventParams) (string, string, string, error) {
-	cn, ok, err := c.loadConn(ctx, userID, -1, 1)
+	var cn conn
+	var ok bool
+	var err error
+	if _, collection, pinned := calendar.EventDestination(ctx); pinned {
+		cn, ok, err = c.eventConn(ctx, userID, collection, joinURL(collection, p.EventKey(userID)+".ics"))
+		cn.calURL = collection
+	} else {
+		cn, ok, err = c.loadConn(ctx, userID, -1, 1)
+	}
 	if err != nil || !ok {
 		return "", "", "", err
 	}
@@ -36,14 +44,12 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	if p.BookingID != "" && status == http.StatusPreconditionFailed {
 		// The create-only PUT may have succeeded before a timeout. Never
 		// overwrite an existing resource or adopt an unrelated event.
-		body, _, code, err := c.getICS(ctx, resourceURL, cn.username, cn.password)
+		found, _, err := c.readBookingEvent(ctx, cn, resourceURL, id, p)
 		if err != nil {
 			return "", "", "", err
 		}
-		events := parseVEvents(body)
-		if code != http.StatusOK || len(events) != 1 || events[0].uid != id+"@calnode" || events[0].cancelled ||
-			!events[0].start.Equal(p.Start) || !events[0].end.Equal(p.End) {
-			return "", "", "", fmt.Errorf("caldav: existing resource does not match booking")
+		if found == "" {
+			return "", "", "", fmt.Errorf("caldav: conflicting event unavailable")
 		}
 		return resourceURL, "", cn.calURL, nil
 	}
@@ -147,6 +153,7 @@ type eventAccount struct {
 // account to act as (the Provider contract's "no matching connection"). Otherwise it returns an
 // error, having sent nothing, unless pickEventOwner finds exactly one account.
 func (c *Client) eventConn(ctx context.Context, userID, calendarID, eventID string) (conn, bool, error) {
+	email, _, pinned := calendar.EventDestination(ctx)
 	var accounts []eventAccount
 	rows, err := c.db.QueryContext(ctx, `
 		SELECT id, COALESCE(account_email,''), access_token_enc, calendar_id
@@ -163,13 +170,18 @@ func (c *Client) eventConn(ctx context.Context, userID, calendarID, eventID stri
 			return conn{}, false, fmt.Errorf("caldav: scan connection: %w", err)
 		}
 		a.collections = []string{bound}
-		accounts = append(accounts, a)
+		if !pinned || a.username == email {
+			accounts = append(accounts, a)
+		}
 	}
 	rows.Close() // #nosec G104 -- rows already fully consumed above; nothing actionable on close error
 	if err := rows.Err(); err != nil {
 		return conn{}, false, err
 	}
 	if len(accounts) == 0 {
+		if pinned {
+			return conn{}, false, calendar.ErrReauthRequired
+		}
 		c.logger.Warn("caldav: no CalDAV account is connected to move or cancel an event; it stays on its calendar",
 			"user_id", userID)
 		return conn{}, false, nil
@@ -190,7 +202,7 @@ func (c *Client) eventConn(ctx context.Context, userID, calendarID, eventID stri
 			return conn{}, false, fmt.Errorf("caldav: scan saved calendar: %w", err)
 		}
 		for i := range accounts {
-			if accounts[i].username == email {
+			if accounts[i].username == email && sameOrigin(accounts[i].collections[0], calID) {
 				accounts[i].collections = append(accounts[i].collections, calID)
 			}
 		}
@@ -202,6 +214,9 @@ func (c *Client) eventConn(ctx context.Context, userID, calendarID, eventID stri
 
 	i, err := pickEventOwner(accounts, calendarID, eventID)
 	if err != nil {
+		if pinned {
+			return conn{}, false, calendar.ErrReauthRequired
+		}
 		return conn{}, false, err
 	}
 	a := accounts[i]
@@ -472,4 +487,129 @@ func foldLine(line string) string {
 		rest = rest[n:]
 	}
 	return b.String()
+}
+
+// ReadBookingEvent never discovers a new destination. Both the exact resource
+// URL and the iCalendar UID must belong to this booking and host.
+func (c *Client) ReadBookingEvent(ctx context.Context, user string, p calendar.CreateEventParams) (string, string, error) {
+	_, collection, pinned := calendar.EventDestination(ctx)
+	id := p.EventKey(user)
+	if !pinned || collection == "" || id == "" {
+		return "", "", fmt.Errorf("caldav: missing booking destination")
+	}
+	resource := joinURL(collection, id+".ics")
+	cn, ok, err := c.eventConn(ctx, user, collection, resource)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok {
+		return "", "", calendar.ErrReauthRequired
+	}
+	return c.readBookingEvent(ctx, cn, resource, id, p)
+}
+
+func (c *Client) readBookingEvent(ctx context.Context, cn conn, resource, id string, p calendar.CreateEventParams) (string, string, error) {
+	body, _, status, err := c.getICS(ctx, resource, cn.username, cn.password)
+	if err != nil {
+		return "", "", err
+	}
+	if status == http.StatusNotFound {
+		return "", "", nil
+	}
+	events := parseVEvents(body)
+	if status != http.StatusOK || len(events) != 1 || events[0].uid != id+"@calnode" || events[0].cancelled ||
+		!events[0].start.Equal(p.Start) || !events[0].end.Equal(p.End) {
+		return "", "", fmt.Errorf("caldav: original event does not match booking")
+	}
+	return resource, "", nil
+}
+
+// FillLocation updates only a Calnode-owned, non-recurring private resource.
+// CalDAV does not invite the booker. Never rewrite a resource with attendees.
+func (c *Client) FillLocation(ctx context.Context, user string, p calendar.LocationUpdate) error {
+	_, dest, ok := calendar.EventDestination(ctx)
+	key := p.EventKey(user)
+	if !ok || key == "" || dest == "" || p.EventID != joinURL(dest, key+".ics") || p.Current == nil {
+		return calendar.ErrLocationConflict
+	}
+	cn, ok, err := c.eventConn(ctx, user, dest, p.EventID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return calendar.ErrReauthRequired
+	}
+	body, etag, status, err := c.getICS(ctx, p.EventID, cn.username, cn.password)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK || etag == "" || etag == "*" {
+		return calendar.ErrLocationConflict
+	}
+	updated, err := addConferenceLocation(body, key, p)
+	if err != nil || updated == "" {
+		return err
+	}
+	if err = p.Current(ctx); err != nil {
+		return err
+	}
+	result, _, err := c.putICS(ctx, p.EventID, cn.username, cn.password, updated, "", etag)
+	if err != nil {
+		return err
+	}
+	if result != http.StatusOK && result != http.StatusNoContent {
+		return calendar.ErrLocationConflict
+	}
+	return nil
+}
+
+func addConferenceLocation(body, key string, p calendar.LocationUpdate) (string, error) {
+	events := parseVEvents(body)
+	if len(events) != 1 || events[0].uid != key+"@calnode" || events[0].cancelled || !events[0].start.Equal(p.Start) || !events[0].end.Equal(p.End) {
+		return "", calendar.ErrLocationConflict
+	}
+	var lines []string
+	var event, seq, ended bool
+	for _, line := range unfold(body) {
+		name, _, value := splitLine(line)
+		switch strings.ToUpper(name) {
+		case "BEGIN":
+			if event || (ended && strings.EqualFold(value, "VEVENT")) {
+				return "", calendar.ErrLocationConflict
+			}
+			event = strings.EqualFold(value, "VEVENT")
+		case "END":
+			if event && strings.EqualFold(value, "VEVENT") {
+				if !seq {
+					lines = append(lines, "SEQUENCE:1")
+				}
+				lines = append(lines, foldLine("LOCATION:"+escapeText(p.Location)))
+				event = false
+				ended = true
+			}
+		case "ATTENDEE", "RRULE", "RECURRENCE-ID", "CONFERENCE":
+			return "", calendar.ErrLocationConflict
+		case "LOCATION":
+			if value == escapeText(p.Location) {
+				return "", nil
+			}
+			return "", calendar.ErrLocationConflict
+		case "DTSTAMP", "LAST-MODIFIED":
+			if event {
+				line = name + ":" + icsUTC(time.Now())
+			}
+		case "SEQUENCE":
+			if event {
+				line = fmt.Sprintf("SEQUENCE:%d", seqPlusOne(line))
+				seq = true
+			}
+		}
+		if line != "" {
+			lines = append(lines, foldLine(line))
+		}
+	}
+	if !ended {
+		return "", calendar.ErrLocationConflict
+	}
+	return strings.Join(lines, "\r\n") + "\r\n", nil
 }

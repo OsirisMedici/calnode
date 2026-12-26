@@ -252,16 +252,7 @@ func (c *Client) buildClient(ctx context.Context, userID, accessEnc, refreshEnc,
 		expiry = time.Now().Add(-time.Second) // force refresh of a stale/unknown token
 	}
 	tok := &oauth2.Token{AccessToken: string(access), RefreshToken: refresh, Expiry: expiry}
-	saving := &oauthstore.SavingTokenSource{
-		Inner: oauth2.ReuseTokenSource(nil, c.config.TokenSource(ctx, tok)),
-		// kind="" → preserve the account_kind + flags already stored (refresh has no id_token).
-		Save: func(ctx context.Context, t *oauth2.Token) error {
-			return c.saveToken(ctx, userID, calID, accountEmail, "", t)
-		},
-		Logger: c.logger,
-		LogMsg: "microsoft: failed to persist refreshed token",
-		UserID: userID,
-	}
+	saving := oauthstore.RefreshSource(c.db, c.key, c.logger, userID, "microsoft", accountEmail, accessEnc, tok, c.config.TokenSource(ctx, tok))
 	return oauth2.NewClient(ctx, saving), nil
 }
 

@@ -119,6 +119,7 @@ func TestDirectories_displayOrder(t *testing.T) {
 	mustExec(t, database, `UPDATE users SET handle = 'ordered-host' WHERE id = ?`, ownerID)
 	seedMember(t, database, "other-owner", "other-owner@example.com")
 	mustExec(t, database, `INSERT INTO teams (id,name,slug) VALUES ('order-team','Order team','order-team')`)
+	mustExec(t, database, `INSERT INTO team_members (id,team_id,user_id) VALUES ('m1','order-team',?),('m2','order-team','other-owner')`, ownerID)
 	// Insert in a different order from the desired output. Slugs deliberately
 	// disagree with names, so sorting solely by slug cannot pass this test.
 	for _, item := range []struct {
@@ -135,13 +136,13 @@ func TestDirectories_displayOrder(t *testing.T) {
 	}
 	// A hosted event participates in the same ordering as owned events.
 	mustExec(t, database, `UPDATE event_types SET user_id = 'other-owner' WHERE slug = 'b-beta'`)
-	mustExec(t, database, `INSERT INTO event_type_hosts (id,event_type_id,user_id,role) VALUES ('order-host','b-beta',?,'required')`, ownerID)
 	for _, slug := range []string{"hidden", "inactive", "unrelated"} {
 		mustExec(t, database, `INSERT INTO event_types (id,user_id,team_id,slug,name,duration_minutes,display_order) VALUES (?,?,'order-team',?, ?,30,-100)`, slug, ownerID, slug, slug)
 	}
 	mustExec(t, database, `UPDATE event_types SET is_public = 0 WHERE slug = 'hidden'`)
 	mustExec(t, database, `UPDATE event_types SET is_active = 0 WHERE slug = 'inactive'`)
 	mustExec(t, database, `UPDATE event_types SET user_id = 'other-owner', team_id = NULL WHERE slug = 'unrelated'`)
+	mustExec(t, database, `INSERT INTO event_type_hosts (id,event_type_id,user_id,role) SELECT id,id,?,'required' FROM event_types WHERE team_id = 'order-team'`, ownerID)
 	checkPages := func(want []string) {
 		t.Helper()
 		for _, page := range []string{"person", "team"} {

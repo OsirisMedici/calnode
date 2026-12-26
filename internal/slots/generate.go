@@ -253,14 +253,17 @@ func hostsByStart(req Request, p params, applyBusy bool, belowNotice map[time.Ti
 
 			avail := windows
 			if applyBusy {
-				avail = subtract(windows, expandBusy(host.Busy, p.bufBefore, p.bufAfter))
+				// Existing meetings already include their margins. To leave room
+				// for our wrap-up before another meeting and our preparation
+				// after it, expand the opposite ends of each occupied period.
+				avail = subtract(windows, expandBusy(host.Busy, p.bufAfter, p.bufBefore))
 			}
 
 			for _, f := range avail {
 				// Align the first slot start up to the nearest interval boundary
 				// on the shared wall clock, so slots land on :00/:15/:30/:45 etc.
 				t := alignUp(f.Start, p.interval, p.alignLoc)
-				for ; !t.Add(p.dur).After(f.End); t = t.Add(p.interval) {
+				for ; !t.Add(p.dur).After(f.End); t = alignUp(t.Add(time.Minute), p.interval, p.alignLoc) {
 					if t.Before(p.minNotice) {
 						// !t.Before(req.Now) is what keeps the attribution honest: a start
 						// in the past would have gone with no notice policy at all, so
@@ -390,6 +393,11 @@ func pickHosts(hosts []HostAvailability, available map[string]bool, mode string)
 	}
 }
 
+// OnGrid matches the shared host wall clock used for public slot generation.
+func OnGrid(t time.Time, interval time.Duration, loc *time.Location) bool {
+	return interval > 0 && alignUp(t, interval, loc).Equal(t)
+}
+
 // alignUp rounds t up to the next multiple of interval counted from local midnight on
 // loc's wall clock, so slots land on :00/:15/:30/:45 for minute-granularity intervals,
 // regardless of when the free window starts.
@@ -401,24 +409,27 @@ func pickHosts(hosts []HostAvailability, available map[string]bool, mode string)
 // 35 minutes) also drifted from day to day; counting from local midnight restarts the
 // grid each day. Wall-clock (not elapsed) arithmetic keeps the grid on DST change days.
 func alignUp(t time.Time, interval time.Duration, loc *time.Location) time.Time {
-	secs := int64(interval.Seconds())
-	if secs <= 0 {
+	if interval <= 0 {
 		return t
 	}
 	if loc == nil {
 		loc = time.UTC
 	}
-	lt := t.In(loc)
-	wall := int64(lt.Hour()*3600 + lt.Minute()*60 + lt.Second()) // seconds past local midnight
-	frac := lt.Nanosecond() != 0
-	if wall%secs == 0 && !frac {
-		return t
+	for {
+		local := t.In(loc)
+		wall := time.Duration(local.Hour())*time.Hour + time.Duration(local.Minute())*time.Minute +
+			time.Duration(local.Second())*time.Second + time.Duration(local.Nanosecond())
+		rem := wall % interval
+		if rem == 0 {
+			return t
+		}
+		next := t.Add(min(interval-rem, 24*time.Hour-wall))
+		// If the offset changes first, restart on the new wall clock. This
+		// retains both occurrences of a repeated hour and skips missing times.
+		_, transition := local.ZoneBounds()
+		if transition.IsZero() || !transition.After(t) || transition.After(next) {
+			return next
+		}
+		t = transition.In(t.Location())
 	}
-	steps := wall/secs + 1
-	y, m, d := lt.Date()
-	out := time.Date(y, m, d, 0, 0, int(steps*secs), 0, loc)
-	for out.Before(t) { // a DST gap/overlap can land the wall-clock instant behind t
-		out = out.Add(interval)
-	}
-	return out.In(t.Location())
 }

@@ -176,6 +176,9 @@ func (c *Client) loadConn(ctx context.Context, userID string, checkConflicts, is
 		if subCal, ok, sErr := connstore.DestinationCalendarID(ctx, c.db, userID, "caldav", cn.username); sErr != nil {
 			return conn{}, false, sErr
 		} else if ok {
+			if !sameOrigin(cn.calURL, subCal) {
+				return conn{}, false, calendar.ErrReauthRequired
+			}
 			cn.calURL = subCal
 		}
 	}
@@ -222,6 +225,9 @@ func (c *Client) conflictConns(ctx context.Context, userID string) ([]conn, erro
 			return nil, err
 		}
 		for _, calURL := range calIDs {
+			if !sameOrigin(d.calURL, calURL) {
+				return nil, calendar.ErrReauthRequired
+			}
 			conns = append(conns, conn{id: d.id, username: d.username, password: string(pw), calURL: calURL})
 		}
 	}
@@ -251,6 +257,18 @@ func (c *Client) saveConnection(ctx context.Context, userID, accountEmail, passw
 		return fmt.Errorf("caldav: save: %w", err)
 	}
 
+	// The same username can exist at another server. Never inherit
+	// collection URLs that would send its password to the old origin.
+	var previous string
+	err = tx.QueryRowContext(ctx, `SELECT calendar_id FROM calendar_connections WHERE user_id=? AND provider='caldav' AND account_email=?`, userID, accountEmail).Scan(&previous)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if previous != "" && !sameOrigin(previous, calURL) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM connection_calendars WHERE user_id=? AND provider='caldav' AND account_email=?`, userID, accountEmail); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM calendar_connections WHERE user_id = ? AND provider = 'caldav' AND account_email = ?`,
 		userID, accountEmail); err != nil {

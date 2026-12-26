@@ -514,3 +514,17 @@ func TestBuildRaw_messageIDDomain(t *testing.T) {
 		})
 	}
 }
+
+func TestCalendarURLsOmitPhoneNumbers(t *testing.T) {
+	for _, d := range []BookingData{
+		{LocationValue: "tel:+15550123456"},
+		{LocationType: "phone", LocationValue: "+1 555 012 3456"},
+	} {
+		for _, raw := range []string{d.GoogleCalURL(), d.OutlookCalURL()} {
+			u, err := url.Parse(raw)
+			if err != nil || u.Query().Has("location") || strings.Contains(raw, "555") {
+				t.Error("calendar URL exposed callback number or failed to parse")
+			}
+		}
+	}
+}

@@ -460,3 +460,95 @@ func TestWorker_skipsJobForDeletedWebhook(t *testing.T) {
 		t.Errorf("job status = %q; want done (skipped silently)", jobStatus)
 	}
 }
+
+func TestWorker_guestLinkWaitPreservesDeliveryAttempts(t *testing.T) {
+	database, svc := setup(t)
+	ctx := context.Background()
+	w := newWorker(t, database, svc)
+	if _, err := database.Exec(`INSERT INTO jobs(id,type,payload,run_at,attempts,max_attempts)
+        VALUES ('waiting','guest.invite','{}','2001-01-01T00:00:00Z',2,3)`); err != nil {
+		t.Fatal(err)
+	}
+	w.RegisterHandler("guest.invite", func(context.Context, string) error { return worker.ErrGuestLinkPending })
+	w.Poll(ctx)
+	var waiting bool
+	if err := database.QueryRow(`SELECT status='pending' AND attempts=2 AND locked_until IS NULL AND run_at>? FROM jobs WHERE id='waiting'`, time.Now().UTC().Format(time.RFC3339)).Scan(&waiting); err != nil || !waiting {
+		t.Fatal("deferred jobs should keep their prior attempt count and release the lock", err)
+	}
+	w.RegisterHandler("guest.invite", func(context.Context, string) error { return io.ErrUnexpectedEOF })
+	if _, err := database.Exec(`UPDATE jobs SET run_at='2001-01-01T00:00:00Z' WHERE id='waiting'`); err != nil {
+		t.Fatal(err)
+	}
+	w.Poll(ctx)
+	var failed bool
+	if err := database.QueryRow(`SELECT status='failed' AND attempts=3 FROM jobs WHERE id='waiting'`).Scan(&failed); err != nil || !failed {
+		t.Fatal("a real delivery error must still use the retry budget", err)
+	}
+}
+
+func TestGuestRevisionsWaitForOutstandingMail(t *testing.T) {
+	database, svc := setup(t)
+	ctx := context.Background()
+	send := func(id, payload string) {
+		t.Helper()
+		if _, err := database.Exec(`INSERT INTO jobs(id,type,payload,run_at) VALUES(?,'guest.invite',?,'2001-01-01T00:00:00Z')`, id, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := newWorker(t, database, svc)
+	second := newWorker(t, database, svc)
+	var delivered []string
+	second.RegisterHandler("guest.invite", func(_ context.Context, payload string) error {
+		delivered = append(delivered, payload)
+		return nil
+	})
+	const other = `{"attendee_id":"b","revision":1}`
+	const changed = `{"attendee_id":"a","revision":2}`
+	first.RegisterHandler("guest.invite", func(context.Context, string) error {
+		// A move or cancellation committed while the original SMTP request
+		// is in flight. Its job must see the final delivery status of revision 1.
+		send("changed", changed)
+		send("other", other)
+		second.Poll(ctx)
+		if len(delivered) != 1 || delivered[0] != other {
+			t.Fatal("a newer revision overtook mail still being delivered")
+		}
+		return nil
+	})
+	send("original", `{"attendee_id":"a","revision":1}`)
+	first.Poll(ctx)
+	second.Poll(ctx)
+	if len(delivered) != 2 || delivered[1] != changed {
+		t.Fatal("pending revision was lost")
+	}
+}
+
+func TestStaleWorkerCannotOverwriteANewClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+		result   error
+	}{
+		{"success", 0, nil}, {"retry", 0, io.ErrUnexpectedEOF}, {"exhausted", 2, io.ErrUnexpectedEOF}, {"deferred", 1, worker.ErrGuestLinkPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database, svc := setup(t)
+			w := newWorker(t, database, svc)
+			if _, err := database.Exec(`INSERT INTO jobs(id,type,payload,run_at,attempts,max_attempts) VALUES('claim','test','{}','2001-01-01T00:00:00Z',?,3)`, tc.attempts); err != nil {
+				t.Fatal(err)
+			}
+			w.RegisterHandler("test", func(context.Context, string) error {
+				// Model a long response arriving after another process took ownership.
+				if _, err := database.Exec(`UPDATE jobs SET status='running',locked_until='2099-01-01T00:00:00Z',last_error='new owner' WHERE id='claim'`); err != nil {
+					t.Fatal(err)
+				}
+				return tc.result
+			})
+			w.Poll(context.Background())
+			var valid bool
+			if err := database.QueryRow(`SELECT status='running' AND locked_until='2099-01-01T00:00:00Z' AND last_error='new owner' FROM jobs WHERE id='claim'`).Scan(&valid); err != nil || !valid {
+				t.Fatal("late result replaced a new claim", err)
+			}
+		})
+	}
+}

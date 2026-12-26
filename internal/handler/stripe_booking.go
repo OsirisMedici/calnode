@@ -15,11 +15,16 @@ const checkoutHoldWindow = 31 * time.Minute
 
 // startBookingCheckout creates a payment session for a held (pending) booking, marks the
 // booking pending_payment, and returns the hosted checkout URL to redirect the booker to.
-func (h *Handler) startBookingCheckout(ctx context.Context, provider payments.Provider, bookingID string, priceCents int, currency, productName, slug, email string) (string, error) {
+func (h *Handler) startBookingCheckout(ctx context.Context, provider payments.Provider, bookingID, eventID string, priceCents int, currency, productName, slug, email string) (string, error) {
 	if currency == "" {
 		currency = "usd"
 	}
 	base := h.publicURL()
+	// Use the configured event owner even when checkout started via the
+	// internal API. The default public host cannot serve a bound event.
+	if site := h.sites.ByEvent[eventID]; site != nil {
+		base = site.Origin
+	}
 	sess, err := provider.CreateCheckout(ctx, payments.CheckoutRequest{
 		AmountMinor:   int64(priceCents),
 		Currency:      currency,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"text/template"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 
 // BookingData carries all the information needed to render booking emails.
 type BookingData struct {
+	SiteWordmark       bool // A client using a text identity in place of a shared instance logo.
+	EventTypeID        string
 	BookingID          string
 	EventTypeName      string
 	EventTypeSlug      string
@@ -26,6 +29,7 @@ type BookingData struct {
 	EndAt              time.Time
 	PreviousStartAt    time.Time // non-zero only for reschedule emails
 	PreviousEndAt      time.Time
+	LocationType       string
 	LocationValue      string
 	CancellationReason string
 	ManageURL          string // manage link (reschedule/cancel), set at booking creation
@@ -183,6 +187,14 @@ func (d BookingData) calDetails() string {
 	return d.Tf("email_booking_with", d.HostName)
 }
 
+// Do not put callback numbers into third-party URLs or browsing history.
+// A tel: value may also be present on older bookings without a location type.
+func (d BookingData) addCalendarLocation(q url.Values) {
+	if d.LocationType != "phone" && d.LocationValue != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(d.LocationValue)), "tel:") {
+		q.Set("location", d.LocationValue)
+	}
+}
+
 // GoogleCalURL builds an "Add to Google Calendar" template link for the booking.
 // It pre-fills a new event in the recipient's own calendar — pull-based, so it
 // never duplicates a Google invite the host's calendar may have already sent.
@@ -192,9 +204,7 @@ func (d BookingData) GoogleCalURL() string {
 	q.Set("text", d.EventTypeName)
 	q.Set("dates", d.StartAt.UTC().Format("20060102T150405Z")+"/"+d.EndAt.UTC().Format("20060102T150405Z"))
 	q.Set("details", d.calDetails())
-	if d.LocationValue != "" {
-		q.Set("location", d.LocationValue)
-	}
+	d.addCalendarLocation(q)
 	return "https://calendar.google.com/calendar/render?" + q.Encode()
 }
 
@@ -207,9 +217,7 @@ func (d BookingData) OutlookCalURL() string {
 	q.Set("startdt", d.StartAt.UTC().Format(time.RFC3339))
 	q.Set("enddt", d.EndAt.UTC().Format(time.RFC3339))
 	q.Set("body", d.calDetails())
-	if d.LocationValue != "" {
-		q.Set("location", d.LocationValue)
-	}
+	d.addCalendarLocation(q)
 	return "https://outlook.office.com/calendar/0/deeplink/compose?" + q.Encode()
 }
 
@@ -447,7 +455,7 @@ var confirmOrgTmpl = template.Must(template.New("confirm-org").Parse(
 {{if .ManageURL}}
 {{.T "email_manage_link_intro"}}
 {{.ManageURL}}
-{{else}}
+{{else if not .HideManageLink}}
 {{.T "email_cancel_link_intro"}}
 {{.BaseURL}}/book/{{.EventTypeSlug}}
 {{end}}{{if .CustomNote}}

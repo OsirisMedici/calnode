@@ -34,6 +34,9 @@ type brandingSettings = branding.Settings
 
 // loadBranding reads the brand identity from the singleton settings row.
 func (h *Handler) loadBranding(ctx context.Context) brandingSettings {
+	if s := guestSite(ctx); s != nil {
+		return s.Settings()
+	}
 	return branding.Load(ctx, h.db)
 }
 
@@ -76,6 +79,11 @@ func opacityCSS(pct int) string {
 // as a relative path; emails need an absolute URL, so it's prefixed with the
 // public base URL here. Cheap single-row read; called once per send batch.
 func (h *Handler) applyBranding(ctx context.Context, d *mailer.BookingData) {
+	if s := h.sites.ByEvent[d.EventTypeID]; s != nil {
+		d.BaseURL = s.Origin
+		s.Settings().ApplyTo(d, s.Origin)
+		return
+	}
 	h.loadBranding(ctx).ApplyTo(d, h.publicURL())
 }
 

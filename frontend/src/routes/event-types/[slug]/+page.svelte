@@ -84,6 +84,7 @@
 	const isOnlineLocation = (t: string) => isOnlineMeeting(t) || t === 'zoom' || t === 'livekit';
 
 	let form = $state({
+		team_id: null as string | null,
 		display_order: 0,
 		name: '', slug: '', description: '', duration_minutes: 30, slot_interval_minutes: 30,
 		is_active: true, is_public: true, show_taken_slots: false,
@@ -92,6 +93,7 @@
 		buffer_before_minutes: 0, buffer_after_minutes: 0,
 		min_notice_minutes: 0, max_future_days: 60,
 		max_active_bookings: 1,
+		max_guests: 0,
 		price_cents: 0, currency: 'usd',
 	});
 
@@ -326,6 +328,7 @@
 			et = await api.get<EventType>(`/v1/event-types/${slug}`);
 			allowPhoneCall = et.allow_phone_call;
 			form = {
+				team_id: et.team_id ?? null,
 				display_order: et.display_order,
 				name: et.name,
 				slug: et.slug,
@@ -343,6 +346,7 @@
 				min_notice_minutes: et.min_notice_minutes,
 				max_future_days: et.max_future_days,
 				max_active_bookings: et.max_active_bookings,
+				max_guests: et.max_guests ?? 0,
 				price_cents: et.price_cents ?? 0,
 				currency: et.currency ?? 'usd',
 			};
@@ -377,6 +381,9 @@
 		// make an event type configured below it via the API unsaveable from the editor -
 		// including when the person is editing something else entirely.
 		if (form.slot_interval_minutes < 1) { toast.error(tr('eventTypeEditor.validation.slotInterval')); return; }
+		if (form.invite_delivery === 'calnode' && !Number(priceMajor) && (!Number.isInteger(form.max_guests) || form.max_guests < 0 || form.max_guests > 10)) {
+			toast.error(tr('eventTypeEditor.validation.maxGuests')); return;
+		}
 		if (form.max_active_bookings < 0) { toast.error(tr('eventTypeEditor.validation.maxActive')); return; }
 		if (routingMode === 'round_robin' && rotationHosts.length === 0) {
 			toast.error(tr('eventTypeEditor.validation.rotation')); return;
@@ -387,6 +394,7 @@
 		etSaving = true;
 		try {
 			const updated = await api.patch<EventType>(`/v1/event-types/${slug}`, {
+				team_id: form.team_id === (et?.team_id ?? null) ? undefined : form.team_id,
 				display_order: form.display_order,
 				slug: form.slug.trim(),
 				name: form.name.trim(),
@@ -405,6 +413,7 @@
 				min_notice_minutes: Number(form.min_notice_minutes),
 				max_future_days: Number(form.max_future_days),
 				max_active_bookings: Number(form.max_active_bookings),
+				max_guests: form.invite_delivery === 'calnode' && !Number(priceMajor) ? Number(form.max_guests) : 0,
 				price_cents: Math.max(0, Math.round(Number(priceMajor) * 100)) || 0,
 				currency: form.currency.trim().toLowerCase() || 'usd',
 				routing_mode: routingMode,
@@ -572,7 +581,8 @@
 			<Tooltip.Root>
 				<Tooltip.Trigger
 					class={buttonVariants({ variant: 'ghost', size: 'icon' })}
-					onclick={() => window.open(`/book/${slug}`, '_blank')}
+					disabled={!et?.booking_url}
+					onclick={() => et?.booking_url && window.open(et.booking_url, '_blank', 'noopener,noreferrer')}
 				>
 					<!-- External link icon (matches the event-types list) -->
 					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
@@ -611,7 +621,7 @@
 		<dt class="text-muted-foreground">{$t('eventTypeEditor.readOnly.labels.location')}</dt><dd>{LOCATION_TYPES.find((l) => l.value === et?.location_type)?.label ?? et.location_type}{#if et.location_value} · {et.location_value}{/if}</dd>
 		<dt class="text-muted-foreground">{$t('eventTypeEditor.readOnly.labels.routing')}</dt><dd class="capitalize">{et.routing_mode.replace('_', ' ')}</dd>
 		<dt class="text-muted-foreground">{$t('eventTypeEditor.readOnly.labels.status')}</dt><dd>{et.is_active ? $t('eventTypeEditor.readOnly.status.active') : $t('eventTypeEditor.readOnly.status.inactive')} · {et.is_public ? $t('eventTypeEditor.readOnly.status.listed') : $t('eventTypeEditor.readOnly.status.unlisted')}</dd>
-		<dt class="text-muted-foreground">{$t('eventTypeEditor.readOnly.labels.bookingPage')}</dt><dd><a href="/book/{et.slug}" target="_blank" rel="noopener" class="text-primary underline">/book/{et.slug}</a></dd>
+		<dt class="text-muted-foreground">{$t('eventTypeEditor.readOnly.labels.bookingPage')}</dt><dd>{#if et.booking_url}<a href={et.booking_url} target="_blank" rel="noopener noreferrer" class="break-all text-primary underline">{et.booking_url}</a>{:else}{$t('eventTypeEditor.unavailableLink')}{/if}</dd>
 	</dl>
 </div>
 
@@ -623,7 +633,7 @@
 </div>
 {/if}
 
-<div class="mb-6 flex gap-1 overflow-x-auto border-b">
+<div class="mb-6 flex flex-wrap gap-1 border-b">
 	{#each TABS as tab}
 		<button
 			type="button"
@@ -640,7 +650,7 @@
 <div class="mb-8">
 	<h2 class="mb-3 text-sm font-semibold uppercase tracking-wider text-muted-foreground">{$t('eventTypeEditor.general.section')}</h2>
 	<div class="rounded-lg border bg-card p-6">
-		<div class="grid grid-cols-2 gap-4">
+		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 			<div class="space-y-1.5">
 				<Label for="et-name">{$t('eventTypeEditor.general.name')}</Label>
 				<Input id="et-name" bind:value={form.name} />
@@ -650,7 +660,26 @@
 				<Input id="et-display-order" type="number" step="1" bind:value={form.display_order} />
 				<p class="text-xs text-muted-foreground">{$t('eventTypeEditor.general.directoryOrderHint')}</p>
 			</div>
-			<div class="space-y-1.5 col-span-2">
+			<div class="space-y-1.5 sm:col-span-2">
+				<Label for="et-team-page">{$t('eventTypeEditor.general.teamPage')}</Label>
+				<Select.Root type="single" value={form.team_id ?? '__none__'}
+					disabled={!et?.team_options?.length && !form.team_id}
+					onValueChange={(v) => { if (v) form.team_id = v === '__none__' ? null : v; }}>
+					<Select.Trigger id="et-team-page" class="w-full">
+						{form.team_id
+							? et?.team_options?.find((team) => team.id === form.team_id)?.name ?? $t('eventTypeEditor.general.teamPageUnavailable')
+							: $t('eventTypeEditor.general.teamPageNone')}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="__none__" label={$t('eventTypeEditor.general.teamPageNone')}>{$t('eventTypeEditor.general.teamPageNone')}</Select.Item>
+						{#each et?.team_options ?? [] as team}
+							<Select.Item value={team.id} label={team.name}>{team.name} · /team/{team.slug}</Select.Item>
+						{/each}
+					</Select.Content>
+				</Select.Root>
+				<p class="text-xs text-muted-foreground">{$t('eventTypeEditor.general.teamPageHint')}</p>
+			</div>
+			<div class="space-y-1.5 sm:col-span-2">
 				<Label for="et-slug">{$t('eventTypeEditor.general.bookingLink')}</Label>
 				<div class="flex items-center gap-1.5">
 					<span class="text-sm text-muted-foreground whitespace-nowrap">{$t('eventTypeEditor.general.bookingLinkPrefix')}</span>
@@ -668,7 +697,7 @@
 				<Input id="et-slot" type="number" min="1" step="5" bind:value={form.slot_interval_minutes} />
 				<p class="text-xs text-muted-foreground">{$t('eventTypeEditor.general.slotIntervalHint')}</p>
 			</div>
-			<div class="col-span-2 space-y-1.5">
+			<div class="sm:col-span-2 space-y-1.5">
 				<Label for="et-desc">{$t('eventTypeEditor.general.description')}</Label>
 				<Textarea id="et-desc" bind:value={form.description} placeholder={$t('eventTypeEditor.general.descriptionPlaceholder')} rows={3} class="resize-y" />
 			</div>
@@ -709,7 +738,7 @@
 		<!-- Location -->
 		<div class="mt-6 border-t pt-5">
 			<p class="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{$t('eventTypeEditor.location.section')}</p>
-			<div class="grid grid-cols-2 gap-4">
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 				<div class="space-y-1.5">
 					<Label for="et-loc">{$t('eventTypeEditor.location.type')}</Label>
 					<Select.Root type="single" bind:value={form.location_type}>
@@ -779,7 +808,7 @@
 		<!-- Calendar invites -->
 		<div class="mt-6 border-t pt-5">
 			<p class="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{$t('eventTypeEditor.invite.section')}</p>
-			<div class="grid grid-cols-2 gap-4">
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 				<div class="space-y-1.5">
 					<Label for="et-invite">{$t('eventTypeEditor.invite.sentBy')}</Label>
 					{#key inviteSelectReset}
@@ -841,7 +870,7 @@
 		<!-- Price -->
 		<div class="mt-6 border-t pt-5">
 			<p class="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{$t('eventTypeEditor.price.section')}</p>
-			<div class="grid grid-cols-2 gap-4">
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 				<div class="space-y-1.5">
 					<Label for="et-price">{$t('eventTypeEditor.price.amount')}</Label>
 					<Input id="et-price" type="number" min="0" step="0.01" bind:value={priceMajor} placeholder="0.00" />
@@ -868,7 +897,7 @@
 		<!-- Scheduling -->
 		<div class="mt-6 border-t pt-5">
 			<p class="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{$t('eventTypeEditor.scheduling.section')}</p>
-			<div class="grid grid-cols-2 gap-4">
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 				<div class="space-y-1.5">
 					<Label for="et-buf-before">{$t('eventTypeEditor.scheduling.bufferBefore')}</Label>
 					<Input id="et-buf-before" type="number" min="0" step="5" bind:value={form.buffer_before_minutes} />
@@ -893,6 +922,16 @@
 					<Label for="et-max-active">{$t('eventTypeEditor.scheduling.maxActive')}</Label>
 					<Input id="et-max-active" type="number" min="0" bind:value={form.max_active_bookings} />
 					<p class="text-xs text-muted-foreground">{$t('eventTypeEditor.scheduling.maxActiveHint')}</p>
+				</div>
+				<div class="space-y-1.5">
+					<Label for="et-max-guests">{$t('eventTypeEditor.scheduling.maxGuests')}</Label>
+					{#if form.invite_delivery === 'calnode' && !Number(priceMajor)}
+						<Input id="et-max-guests" type="number" min="0" max="10" step="1" bind:value={form.max_guests} />
+						<p class="text-xs text-muted-foreground">{$t('eventTypeEditor.scheduling.maxGuestsHint')}</p>
+					{:else}
+						<Input id="et-max-guests" type="number" value={0} disabled />
+						<p class="text-xs text-muted-foreground">{$t('eventTypeEditor.scheduling.maxGuestsDisabled')}</p>
+					{/if}
 				</div>
 			</div>
 		</div>
@@ -1243,7 +1282,11 @@
 {/if}
 
 {#if activeTab === 'embed'}
-	<EmbedPanel slug={et?.slug ?? ''} />
+	{#if et?.booking_url}
+		<EmbedPanel slug={et.slug} embedOrigin={new URL(et.booking_url, $page.url).origin} />
+	{:else}
+		<p class="mt-4 text-sm text-muted-foreground">{$t('eventTypeEditor.unavailableLink')}</p>
+	{/if}
 {/if}
 
 {#if activeTab === 'general' || activeTab === 'hosts' || activeTab === 'notifications'}

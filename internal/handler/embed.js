@@ -650,13 +650,18 @@
       var email = el('input', emailAttrs);
       form.appendChild(el('div', { class: 'field' }, [el('label', { text: t(this.i18n, 'name_label') }), name]));
       form.appendChild(el('div', { class: 'field' }, [el('label', { text: t(this.i18n, 'email_label') }), email]));
+      var extra = el('input', { type: 'email', multiple: 'multiple', autocomplete: 'off', id: 'guest-emails', 'aria-describedby': 'guest-help' });
+      if (this.info.max_guests) form.appendChild(el('div', { class: 'field' }, [
+        el('label', { for: 'guest-emails', text: t(this.i18n, 'guest_emails').replace('%d', this.info.max_guests) }),
+        extra, el('small', { id: 'guest-help', text: t(this.i18n, 'guest_hint') }),
+      ]));
       var phone = el('input', { type: 'tel', maxlength: '40', autocomplete: 'tel', id: 'phone-call-number' });
       if (this.info.allow_phone_call) form.appendChild(el('div', { class: 'field' }, [el('label', { for: 'phone-call-number', text: t(this.i18n, 'phone_call_number') }), phone]));
       var qInputs = [];
       this.questions.forEach(function (q) {
         var inp, field;
         if (q.type === 'checkbox') {
-          inp = el('input', { type: 'checkbox' });
+          inp = el('input', { type: 'checkbox', autocomplete: 'off' });
           // Native required on a checkbox means "must be ticked" — the browser blocks
           // submit with its own prompt. This was the only branch not setting it, so a
           // required consent box relied entirely on the server to reject it.
@@ -674,7 +679,16 @@
         form.appendChild(field);
         qInputs.push({ q: q, inp: inp });
       });
-      var errBox = el('p', { class: 'form-error' });
+      var optIn = el('input', { type: 'checkbox', id: 'count-conversion', autocomplete: 'off' });
+      if (this.info.count_conversions) form.appendChild(el('div', { class: 'field' }, [
+        el('div', { class: 'field-checkbox' }, [optIn, el('label', { for: 'count-conversion', text: t(this.i18n, 'count_conversion') })])
+      ]));
+      var errBox = el('p', { class: 'form-error', role: 'alert' });
+      [extra, email].forEach(function (field) {
+        field.addEventListener('input', function () {
+          if (errBox.textContent === t(self.i18n, 'invalid_guest_list')) errBox.textContent = '';
+        });
+      });
       var cta = el('button', { class: 'btn-primary', type: 'submit', text: t(this.i18n, 'confirm_booking') });
       form.appendChild(errBox); form.appendChild(cta);
       var attempt;
@@ -682,6 +696,8 @@
         e.preventDefault();
         if (cta.disabled || !form.reportValidity()) return;
         errBox.textContent = '';
+        var guests = extra.value.trim() ? extra.value.split(',').map(function (v) { return v.trim(); }) : [];
+        if (guests.length > (self.info.max_guests || 0)) { errBox.textContent = t(self.i18n, 'invalid_guest_list'); return; }
         self.card.inert = true;
         cta.disabled = true; back.disabled = true; cta.textContent = t(self.i18n, 'confirming');
         var answers = [];
@@ -690,12 +706,12 @@
           // send 'Yes' or omit the answer entirely, which both diverged from the booking
           // page's stored value and made "declined" indistinguishable from "never asked".
           if (x.inp.type === 'checkbox') {
-            answers.push({ question_id: x.q.id, value: x.inp.checked ? 'yes' : 'no' });
+            answers.push({ question_id: x.q.id, revision: x.q.revision, value: x.inp.checked ? 'yes' : 'no' });
           } else if (x.inp.value) {
-            answers.push({ question_id: x.q.id, value: x.inp.value });
+            answers.push({ question_id: x.q.id, revision: x.q.revision, value: x.inp.value });
           }
         });
-        var body = JSON.stringify({ event_type_slug: self.slug, start_at: slot.start, name: name.value.trim(), email: email.value.trim().toLowerCase(), phone: phone.value.trim(), timezone: TZ, language: self.locale, hp_extra: hp.value, answers: answers });
+        var body = JSON.stringify({ event_type_slug: self.slug, start_at: slot.start, name: name.value.trim(), guests: guests, count_conversion: optIn.checked, email: email.value.trim().toLowerCase(), phone: phone.value.trim(), timezone: TZ, language: self.locale, hp_extra: hp.value, answers: answers });
         if (!attempt || attempt.body !== body) {
           attempt = { body: body, key: 'widget-' + crypto.getRandomValues(new Uint32Array(4)).join('-') };
         }

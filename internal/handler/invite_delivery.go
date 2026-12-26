@@ -53,13 +53,10 @@ func hostEventsGuestless(mode string) bool {
 	return mode == booking.InviteByCalnode || mode == booking.InviteByNone
 }
 
-// calendarInvitee is the address passed as CreateEventParams.OrganizerEmail for a host's
-// calendar event: the booker when the hosts' calendars send the invite, "" when Calnode
-// does or nobody does. Google and Microsoft add that address as the event's attendee, so "" leaves them
-// no one to email and the event private to the host. CalDAV never sends invites; there it
-// only decides whether the stored event names the booker at all.
-func calendarInvitee(mode, bookerEmail string) string {
-	if hostEventsGuestless(mode) {
+// Only the primary's provider may invite the booker. Other hosts keep
+// private calendar copies, including during reassignment and recovery.
+func calendarInvitee(mode, bookerEmail string, primary bool) string {
+	if !primary || hostEventsGuestless(mode) {
 		return ""
 	}
 	return bookerEmail

@@ -4,9 +4,16 @@ import (
 	"database/sql"
 	"net/http"
 	"time"
+
+	"github.com/calnode/calnode/internal/booking"
 )
 
-// ListUsers handles GET /v1/users — admin only. Returns all users.
+// Bootstrap creates the Raven integration and its restricted API key together.
+// A service account cannot sign in or take over ownership. Identify it by the
+// credential, never by display name, email domain, or disabled password login.
+const ravenServiceUserIDs = `(SELECT user_id FROM api_keys WHERE raven_only=1)`
+
+// ListUsers handles GET /v1/users — admin only. Returns workspace members.
 func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	admin, ok := userFromContext(r.Context())
 	if !ok || !admin.IsAdmin {
@@ -16,9 +23,9 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 
 	// Archived members are hidden unless explicitly requested (?include_archived=true).
 	includeArchived := r.URL.Query().Get("include_archived") == "true"
-	where := "WHERE u.archived_at IS NULL"
-	if includeArchived {
-		where = ""
+	where := "WHERE u.id NOT IN " + ravenServiceUserIDs
+	if !includeArchived {
+		where += " AND u.archived_at IS NULL"
 	}
 	rows, err := h.db.QueryContext(r.Context(), `
 		SELECT u.id, u.email, u.name, u.iana_timezone, u.is_admin, u.is_owner, u.email_login,
@@ -42,6 +49,7 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		Email          string    `json:"email"`
 		Name           string    `json:"name"`
 		Handle         string    `json:"handle,omitempty"`
+		DirectoryURLs  []string  `json:"directory_urls"`
 		Timezone       string    `json:"timezone"`
 		IsAdmin        bool      `json:"is_admin"`
 		IsOwner        bool      `json:"is_owner"`
@@ -66,6 +74,7 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 			&u.Provider, &u.AvatarURL, &u.Handle, &u.CreatedAt, &archivedAt, &u.ArchivedBy, &u.ArchivedByName); err != nil {
 			continue
 		}
+		u.DirectoryURLs = h.directoryURLs("u", u.Handle, u.ID)
 		u.IsAdmin = isAdmin != 0
 		u.IsOwner = isOwner != 0
 		u.EmailLogin = emailLogin != 0
@@ -119,6 +128,28 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, http.StatusOK, out)
 }
 
+// beginMemberAdmin rechecks the acting user's current authority in the same
+// transaction as archive, restore, or removal. Ownership may have changed
+// since authentication. Callers must commit or roll back the returned tx.
+func (h *Handler) beginMemberAdmin(w http.ResponseWriter, r *http.Request, actor *AuthUser) *sql.Tx {
+	tx, err := h.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return nil
+	}
+	err = tx.QueryRowContext(r.Context(), `SELECT is_owner FROM users WHERE id=? AND is_admin=1 AND archived_at IS NULL`, actor.ID).Scan(&actor.IsOwner)
+	if err != nil {
+		_ = tx.Rollback()
+		if err == sql.ErrNoRows {
+			h.writeError(w, http.StatusForbidden, "admin access required")
+		} else {
+			h.writeError(w, http.StatusInternalServerError, "internal error")
+		}
+		return nil
+	}
+	return tx
+}
+
 // DeleteUser handles DELETE /v1/users/{id} — admin only.
 //
 // Guards (PRD §8.10):
@@ -139,9 +170,15 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tx := h.beginMemberAdmin(w, r, &admin)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+
 	var targetIsAdmin, targetIsOwner int
-	err := h.db.QueryRowContext(r.Context(),
-		`SELECT is_admin, is_owner FROM users WHERE id = ?`, targetID).
+	err := tx.QueryRowContext(r.Context(),
+		`SELECT is_admin, is_owner FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, targetID).
 		Scan(&targetIsAdmin, &targetIsOwner)
 	if err == sql.ErrNoRows {
 		h.writeError(w, http.StatusNotFound, "user not found")
@@ -168,11 +205,11 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	// guard and the delete either FK-aborts or silently drops their seat.
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var upcoming int
-	if err := h.db.QueryRowContext(r.Context(), `
+	if err := tx.QueryRowContext(r.Context(), `
 		SELECT COUNT(DISTINCT b.id) FROM bookings b
 		LEFT JOIN booking_hosts bh ON bh.booking_id = b.id
 		WHERE (b.host_id = ? OR bh.user_id = ?)
-		  AND b.status != 'cancelled' AND b.end_at > ?`,
+		  AND b.status != 'cancelled' AND julianday(b.end_at) > julianday(?)`,
 		targetID, targetID, now).Scan(&upcoming); err != nil {
 		h.logger.ErrorContext(r.Context(), "delete user: count bookings", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -191,7 +228,7 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	// primary-host rows block here. Reassigning a booking moves its host_id and
 	// clears this guard.
 	var historical int
-	if err := h.db.QueryRowContext(r.Context(), `
+	if err := tx.QueryRowContext(r.Context(), `
 		SELECT COUNT(*) FROM bookings WHERE host_id = ?`,
 		targetID).Scan(&historical); err != nil {
 		h.logger.ErrorContext(r.Context(), "delete user: count hosted bookings", "error", err)
@@ -204,7 +241,18 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.db.ExecContext(r.Context(), `DELETE FROM users WHERE id = ?`, targetID)
+	pending, err := booking.HostCleanupPending(r.Context(), tx, "", targetID)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "delete user: calendar cleanup", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if pending {
+		h.writeError(w, http.StatusConflict, "this member's previous calendar events are still being removed; wait, or disconnect their calendar to leave those events in place")
+		return
+	}
+
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM users WHERE id = ?`, targetID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "delete user: exec", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -212,6 +260,10 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		h.writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	h.writeJSON(w, http.StatusOK, map[string]any{"ok": true})

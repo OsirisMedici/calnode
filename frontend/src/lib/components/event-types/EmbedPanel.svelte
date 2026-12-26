@@ -1,14 +1,11 @@
 <script lang="ts">
-	import { page } from '$app/stores';
 	import { Button } from '$lib/components/ui/button';
 	import { toast } from 'svelte-sonner';
 	import { t, tr } from '$lib/i18n';
 
-	let { slug }: { slug: string } = $props();
+	// The embed script must use the guest host so it resolves the right site.
+	let { slug, embedOrigin }: { slug: string; embedOrigin: string } = $props();
 
-	// The widget derives its API base from the script's own origin, so the
-	// instance origin is all the snippet needs.
-	const embedOrigin = $derived($page.url.origin);
 	const inlineSnippet = $derived(
 		`<script src="${embedOrigin}/embed.js" async><\/script>\n<calnode-booking slug="${slug}"></calnode-booking>`
 	);

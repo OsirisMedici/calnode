@@ -217,6 +217,9 @@ func TestUpdate_eventInPickedCalendarResolvesToItsAccount(t *testing.T) {
 	}
 	svc := newSvc(c)
 	work := srvA.URL + "/calendars/a/work/"
+	if err := c.seedDiscoveredCalendars(ctx, "u1", "a@a.test", srvA.URL+"/calendars/a/home/", []discoveredCalendar{{URL: srvA.URL + "/calendars/a/home/"}, {URL: work}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.SetAccountCalendars(ctx, "u1", "caldav", "a@a.test", []calendar.CalendarSelection{
 		{CalendarInfo: calendar.CalendarInfo{ID: srvA.URL + "/calendars/a/home/"}, CheckConflicts: true},
 		{CalendarInfo: calendar.CalendarInfo{ID: work}, CheckConflicts: true, IsDestination: true},

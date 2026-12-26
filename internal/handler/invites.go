@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -9,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -41,116 +41,105 @@ func (h *Handler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
-	if req.Email == "" {
-		h.writeError(w, http.StatusBadRequest, "email is required")
+	if addr, err := mail.ParseAddress(req.Email); err != nil || addr.Address != req.Email {
+		h.writeError(w, http.StatusBadRequest, "a valid email address is required")
 		return
 	}
-
-	// Reject if a user with this email already exists. This is a friendly pre-flight
-	// check only — users.email has a UNIQUE constraint (migration 00001), so a real
-	// duplicate is still rejected at the DB even if this query itself errors.
-	var exists int
-	//nolint:errcheck
-	// #nosec G104
-	h.db.QueryRowContext(r.Context(),
-		`SELECT COUNT(*) FROM users WHERE email = ?`, req.Email).Scan(&exists)
-	if exists > 0 {
-		h.writeError(w, http.StatusConflict, "a user with this email already exists")
-		return
-	}
-
-	id, inviteURL, expiresAt, err := h.issueInvite(r.Context(), req.Email, admin.Name, admin.ID)
-	if err != nil {
-		h.logger.ErrorContext(r.Context(), "invite: issue", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-
-	h.writeJSON(w, http.StatusCreated, map[string]any{
-		"id":         id,
-		"email":      req.Email,
-		"invite_url": inviteURL,
-		"expires_at": expiresAt,
-		"email_sent": h.isEmailEnabled(),
-		"note":       "This link expires in 7 days and is locked to " + req.Email + ". It cannot be used by anyone else.",
-	})
+	h.issueInvite(w, r, admin, req.Email, "")
 }
 
-// issueInvite invalidates any unused invite for email, mints a fresh token, emails
-// the link when SMTP is configured, and returns the invite URL + expiry. Shared by
-// CreateInvite and ResendInvite so the two never diverge.
-func (h *Handler) issueInvite(ctx context.Context, email, adminName, adminID string) (id, inviteURL, expiresAt string, err error) {
-	// Only one live link per email — best effort. If this fails, the worst case is
-	// more than one valid invite link existing briefly; not a security issue.
-	//nolint:errcheck
-	// #nosec G104
-	h.db.ExecContext(ctx,
-		`DELETE FROM invite_tokens WHERE email = ? AND used_at IS NULL`, email)
-
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", "", "", err
-	}
-	token := hex.EncodeToString(raw)
-	id = uid.New()
-	expiresAt = time.Now().UTC().Add(inviteDuration).Format(time.RFC3339)
-	if _, err := h.db.ExecContext(ctx, `
-		INSERT INTO invite_tokens (id, email, token_hash, created_by, expires_at)
-		VALUES (?, ?, ?, ?, ?)`,
-		id, email, hashInviteToken(token), adminID, expiresAt); err != nil {
-		return "", "", "", err
-	}
-
-	inviteURL = h.baseURL + "/admin/invite/" + token
-	if h.isEmailEnabled() {
-		_ = h.mailer.Send(ctx, mailer.Message{
-			To:      []string{email},
-			Subject: "You've been invited to Calnode",
-			Text: "You've been invited to join Calnode by " + adminName + ".\n\n" +
-				"Click the link below to set up your account. The link expires in 7 days " +
-				"and is locked to this email address.\n\n" + inviteURL + "\n\n" +
-				"If you weren't expecting this invite, you can safely ignore this email.",
-		})
-	}
-	return id, inviteURL, expiresAt, nil
-}
-
-// ResendInvite handles POST /v1/invites/{id}/resend — admin re-issues a pending
-// invite with a fresh token + expiry and re-sends the email. The original token
-// can't be recovered (only its hash is stored), so resend mints a new link.
+// ResendInvite reissues an unused link. Only the exact invite that was selected
+// may be replaced, so a concurrent revoke or claim cannot be undone.
 func (h *Handler) ResendInvite(w http.ResponseWriter, r *http.Request) {
 	admin, ok := userFromContext(r.Context())
 	if !ok || !admin.IsAdmin {
 		h.writeError(w, http.StatusForbidden, "admin access required")
 		return
 	}
-	id := r.PathValue("id")
+	h.issueInvite(w, r, admin, "", r.PathValue("id"))
+}
 
-	var email string
-	err := h.db.QueryRowContext(r.Context(),
-		`SELECT email FROM invite_tokens WHERE id = ? AND used_at IS NULL`, id).Scan(&email)
-	if errors.Is(err, sql.ErrNoRows) {
-		h.writeError(w, http.StatusNotFound, "invite not found or already used")
+func (h *Handler) issueInvite(w http.ResponseWriter, r *http.Request, admin AuthUser, email, priorID string) {
+	ctx := r.Context()
+	fail := func(err error) {
+		h.logger.ErrorContext(ctx, "invite: issue", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+	}
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		fail(err)
 		return
 	}
+	defer tx.Rollback() //nolint:errcheck
+	if priorID != "" {
+		err := tx.QueryRowContext(ctx, `SELECT email FROM invite_tokens WHERE id=? AND used_at IS NULL`, priorID).Scan(&email)
+		if errors.Is(err, sql.ErrNoRows) {
+			h.writeError(w, http.StatusNotFound, "invite not found or already used")
+			return
+		}
+		if err != nil {
+			fail(err)
+			return
+		}
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email=? COLLATE NOCASE)`, email).Scan(&exists); err != nil {
+		fail(err)
+		return
+	}
+	if exists {
+		h.writeError(w, http.StatusConflict, "a user with this email already exists")
+		return
+	}
+	// A failed insertion must leave the previous link usable.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM invite_tokens WHERE email=? COLLATE NOCASE AND used_at IS NULL`, email); err != nil {
+		fail(err)
+		return
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		fail(err)
+		return
+	}
+	token := hex.EncodeToString(raw)
+	id := uid.New()
+	expiresAt := time.Now().UTC().Add(inviteDuration).Format(time.RFC3339)
+	result, err := tx.ExecContext(ctx, `INSERT INTO invite_tokens(id,email,token_hash,created_by,expires_at)
+  SELECT ?,?,?,id,? FROM users WHERE id=? AND is_admin=1 AND archived_at IS NULL`, id, email, hashInviteToken(token), expiresAt, admin.ID)
 	if err != nil {
-		h.logger.ErrorContext(r.Context(), "resend invite: lookup", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
+		fail(err)
+		return
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		h.writeError(w, http.StatusForbidden, "admin access required")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		fail(err)
 		return
 	}
 
-	newID, inviteURL, expiresAt, err := h.issueInvite(r.Context(), email, admin.Name, admin.ID)
-	if err != nil {
-		h.logger.ErrorContext(r.Context(), "resend invite: issue", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
+	inviteURL := h.baseURL + "/admin/invite/" + token
+	sent := false
+	if h.isEmailEnabled() {
+		err := h.mailer.Send(ctx, mailer.Message{
+			To:      []string{email},
+			Subject: "You've been invited to Calnode",
+			Text: "You've been invited to join Calnode by " + admin.Name + ".\n\n" +
+				"Click the link below to set up your account. The link expires in 7 days " +
+				"and is locked to this email address.\n\n" + inviteURL + "\n\n" +
+				"If you weren't expecting this invite, you can safely ignore this email.",
+		})
+		sent = err == nil
 	}
-	h.writeJSON(w, http.StatusOK, map[string]any{
-		"id":         newID,
-		"email":      email,
-		"invite_url": inviteURL,
-		"expires_at": expiresAt,
-		"email_sent": h.isEmailEnabled(),
+	status := http.StatusCreated
+	if priorID != "" {
+		status = http.StatusOK
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	h.writeJSON(w, status, map[string]any{
+		"id": id, "email": email, "invite_url": inviteURL, "expires_at": expiresAt, "email_sent": sent,
+		"note": "This link expires in 7 days and creates an account for " + email + ". Keep it private.",
 	})
 }
 
@@ -219,6 +208,7 @@ func (h *Handler) RevokeInvite(w http.ResponseWriter, r *http.Request) {
 // GetInvite handles GET /v1/invites/{token} — public. Validates the token and
 // returns the locked email so the claim form can pre-fill it.
 func (h *Handler) GetInvite(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	token := r.PathValue("token")
 	tokenHash := hashInviteToken(token)
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -263,6 +253,10 @@ func (h *Handler) ClaimInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Timezone == "" {
 		req.Timezone = "UTC"
+	}
+	if _, err := time.LoadLocation(req.Timezone); err != nil || req.Timezone == "Local" {
+		h.writeError(w, http.StatusBadRequest, "invalid timezone")
+		return
 	}
 
 	tx, err := h.db.BeginTx(r.Context(), nil)

@@ -143,7 +143,7 @@ func TestGenerateWithTaken_bufferBlockedIsTaken(t *testing.T) {
 	mon := utcDate(2026, 6, 15)
 	host := singleHost("h1", time.UTC, monRules("09:00", "12:00"), busyUTC(11, 0, 12, 0, mon))
 	req := takenReq([]slots.HostAvailability{host}, "fixed")
-	req.Event.BufferBeforeMinutes = 30 // pushes the block back over the 10:00 start
+	req.Event.BufferAfterMinutes = 30 // the 10:00 slot needs wrap-up time after 11:00
 
 	free, taken, err := slots.GenerateWithTaken(req)
 	if err != nil {

@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Neem deze boeking op in anonieme statistieken.",
+  "guest_emails": "Extra gasten (maximaal %d)",
+  "guest_hint": "Scheid e-mailadressen met komma’s. Elke gast krijgt een eigen uitnodiging.",
+  "invalid_guest_list": "Controleer de limiet en gebruik unieke e-mailadressen. Laat je eigen adres weg.",
+  "guest_name": "Gast",
   "book_by_chat": "Boeken via chat",
   "close": "Sluiten",
   "assistant_greeting": "Hallo! Vertel me ongeveer wanneer je wilt afspreken, bijvoorbeeld “dinsdagmiddag” of “volgende week”, en ik zoek een tijd. Je kunt ook gewoon de agenda gebruiken.",
@@ -150,6 +155,7 @@
   "err_booking_limit": "Je hebt al het maximale aantal komende boekingen voor dit evenement bereikt. Annuleer een bestaande boeking of wacht tot die voorbij is voordat je een nieuwe maakt.",
   "err_email_throttled": "Te veel recente boekingen vanaf dit e-mailadres. Probeer het later opnieuw.",
   "err_required_field": "verplicht veld %q ontbreekt",
+  "err_questions_changed": "De boekingsvragen zijn gewijzigd. Laad de pagina opnieuw en controleer je antwoorden.",
   "err_required_checkbox": "%q moet aangevinkt zijn",
   "err_invalid_option": "ongeldige optie voor %[1]q: %[2]q is geen toegestane keuze",
   "assistant_unavailable": "De boekingsassistent is momenteel niet beschikbaar. Kies een tijd in de agenda hieronder.",

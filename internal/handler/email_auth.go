@@ -187,7 +187,7 @@ func (h *Handler) AdminSetPassword(w http.ResponseWriter, r *http.Request) {
 	// the owner's own password is changed only via /v1/users/me/password.
 	var targetIsAdmin, targetIsOwner int
 	err := h.db.QueryRowContext(r.Context(),
-		`SELECT is_admin, is_owner FROM users WHERE id = ?`, targetID).
+		`SELECT is_admin, is_owner FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, targetID).
 		Scan(&targetIsAdmin, &targetIsOwner)
 	if errors.Is(err, sql.ErrNoRows) {
 		h.writeError(w, http.StatusNotFound, "user not found")
@@ -213,11 +213,20 @@ func (h *Handler) AdminSetPassword(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if _, err := h.db.ExecContext(r.Context(),
-		`UPDATE users SET password_hash = ?, email_login = 1 WHERE id = ?`,
-		string(newHash), targetID); err != nil {
+	// Hashing may outlive a role change. Check both accounts again at write time.
+	result, err := h.db.ExecContext(r.Context(),
+		`UPDATE users SET password_hash = ?, email_login = 1
+		 WHERE id = ? AND id NOT IN `+ravenServiceUserIDs+` AND is_owner = 0
+		   AND EXISTS (SELECT 1 FROM users a WHERE a.id = ? AND a.archived_at IS NULL
+		               AND a.is_admin = 1 AND (a.is_owner = 1 OR users.is_admin = 0))`,
+		string(newHash), targetID, admin.ID)
+	if err != nil {
 		h.logger.ErrorContext(r.Context(), "admin set password: update", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		h.writeError(w, http.StatusConflict, "membership changed; reload before resetting the password")
 		return
 	}
 	// targetID is never the caller (checked above), so there's no "current session" to

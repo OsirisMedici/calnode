@@ -31,15 +31,18 @@ type directoryMember struct {
 }
 
 type directoryPageData struct {
-	Locale     string
-	Title      string
-	Subtitle   string // server-composed sentence naming the person/team
-	AvatarURL  string
-	Initial    string
-	Members    []directoryMember // team page only
-	Items      []directoryItem
-	CSSVersion string
-	T          func(string) string
+	CanonicalURL     string
+	AccentColor      string
+	AccentForeground string
+	Locale           string
+	Title            string
+	Subtitle         string // server-composed sentence naming the person/team
+	AvatarURL        string
+	Initial          string
+	Members          []directoryMember // team page only
+	Items            []directoryItem
+	CSSVersion       string
+	T                func(string) string
 
 	HeadHTML         template.HTML
 	GTMContainerID   string
@@ -58,20 +61,23 @@ type directoryPageData struct {
 // reinvented in the template.
 func (h *Handler) directoryItems(ctx context.Context, loc *i18n.Locale, where string, args ...any) ([]directoryItem, error) {
 	rows, err := h.db.QueryContext(ctx, `
-		SELECT slug, name, duration_minutes, location_type, COALESCE(location_value,''),
+		SELECT id,slug, name, duration_minutes, location_type, COALESCE(location_value,''),
 		       price_cents, currency
-		FROM event_types et WHERE `+where+` ORDER BY et.display_order, et.name, et.slug`, args...) // #nosec G202 -- where is one of two literals at the call sites; every value is bound via args...
+		FROM event_types et WHERE `+where+` ORDER BY et.display_order, et.name, et.slug`, args...) // #nosec G202 -- where is one of the fixed literals at the call sites; every value is bound via args...
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []directoryItem{}
 	for rows.Next() {
-		var slug, name, locType, locValue, currency string
+		var id, slug, name, locType, locValue, currency string
 		var durMins, priceCents int
-		if err := rows.Scan(&slug, &name, &durMins, &locType, &locValue, &priceCents, &currency); err != nil {
+		if err := rows.Scan(&id, &slug, &name, &durMins, &locType, &locValue, &priceCents, &currency); err != nil {
 			rows.Close() // #nosec G104 -- already returning the scan error; nothing more actionable
 			return nil, err
+		}
+		if !h.siteEvent(ctx, slug, id) {
+			continue
 		}
 		parts := []string{durationLabel(durMins, loc)}
 		if ll := locationLabel(locType, locValue, loc); ll != "" {
@@ -89,7 +95,7 @@ func (h *Handler) directoryItems(ctx context.Context, loc *i18n.Locale, where st
 }
 
 func (h *Handler) renderDirectory(w http.ResponseWriter, r *http.Request, data directoryPageData) {
-	track := h.loadTrackingSettings(r.Context())
+	track := h.siteTracking(r.Context())
 	brand := h.loadBranding(r.Context())
 	loc := h.resolveLocaleWithFallback(r, brand.FallbackLocale)
 	data.Locale = loc.Code
@@ -99,6 +105,12 @@ func (h *Handler) renderDirectory(w http.ResponseWriter, r *http.Request, data d
 	data.GTMContainerID = track.GTMContainerID
 	data.GA4MeasurementID = track.GA4MeasurementID
 	data.BusinessName = brand.BusinessName
+	if site := guestSite(r.Context()); site != nil {
+		data.CanonicalURL = site.Origin + r.URL.Path
+		data.AvatarURL = approvedAvatar(site, data.AvatarURL)
+		data.AccentColor = accentOrDefault(site.Accent)
+		data.AccentForeground = accentForeground(data.AccentColor)
+	}
 	data.LogoURL = brand.LogoURL
 	data.LogoHeight = pageLogoHeight(brand.LogoHeight)
 	data.LogoOpacity = opacityCSS(brand.LogoOpacity)
@@ -149,6 +161,10 @@ func (h *Handler) PersonPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+	if s := guestSite(r.Context()); s != nil && (s.People[handle] != userID || len(items) == 0) {
+		http.NotFound(w, r)
+		return
+	}
 	h.renderDirectory(w, r, directoryPageData{
 		Title:     name,
 		Subtitle:  loc.Tf("directory_person_subtitle", name),
@@ -176,9 +192,9 @@ func (h *Handler) TeamPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mRows, err := h.db.QueryContext(r.Context(), `
-		SELECT u.name, COALESCE(u.handle,'') FROM team_members tm
+		SELECT u.id,u.name, COALESCE(u.handle,'') FROM team_members tm
 		JOIN users u ON u.id = tm.user_id
-		WHERE tm.team_id = ? AND u.archived_at IS NULL
+		WHERE tm.team_id = ? AND u.archived_at IS NULL AND u.id NOT IN `+ravenServiceUserIDs+`
 		ORDER BY u.name`, teamID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "team page: load members", "error", err)
@@ -187,12 +203,16 @@ func (h *Handler) TeamPage(w http.ResponseWriter, r *http.Request) {
 	}
 	members := []directoryMember{}
 	for mRows.Next() {
+		var uid string
 		var m directoryMember
-		if err := mRows.Scan(&m.Name, &m.Handle); err != nil {
+		if err := mRows.Scan(&uid, &m.Name, &m.Handle); err != nil {
 			mRows.Close() // #nosec G104 -- already returning the scan error; nothing more actionable
 			h.logger.ErrorContext(r.Context(), "team page: scan member", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
+		}
+		if s := guestSite(r.Context()); s != nil && s.People[m.Handle] != uid {
+			continue
 		}
 		members = append(members, m)
 	}
@@ -206,10 +226,15 @@ func (h *Handler) TeamPage(w http.ResponseWriter, r *http.Request) {
 	brand := h.loadBranding(r.Context())
 	loc := h.resolveLocaleWithFallback(r, brand.FallbackLocale)
 	items, err := h.directoryItems(r.Context(), loc,
-		`et.team_id = ? AND et.is_public = 1 AND et.is_active = 1`, teamID)
+		`et.team_id = ? AND et.is_public = 1 AND et.is_active = 1 AND et.archived_at IS NULL
+		 AND `+eligibleAssignedTeam, teamID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "team page: load event types", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if s := guestSite(r.Context()); s != nil && (s.Teams[slug] != teamID || len(items) == 0) {
+		http.NotFound(w, r)
 		return
 	}
 	h.renderDirectory(w, r, directoryPageData{

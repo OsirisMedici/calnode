@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Diese Buchung in anonyme Statistiken aufnehmen.",
+  "guest_emails": "Weitere Gäste (maximal %d)",
+  "guest_hint": "E-Mail-Adressen mit Kommas trennen. Jeder Gast erhält eine eigene Einladung.",
+  "invalid_guest_list": "Bitte das Limit beachten und nur unterschiedliche E-Mail-Adressen ohne die eigene angeben.",
+  "guest_name": "Gast",
   "book_by_chat": "Per Chat buchen",
   "close": "Schließen",
   "assistant_greeting": "Hallo! Sagen Sie mir ungefähr, wann Sie sich treffen möchten – zum Beispiel „Dienstagnachmittag“ oder „nächste Woche“ – und ich finde einen Termin. Sie können auch jederzeit den Kalender verwenden.",
@@ -150,6 +155,7 @@
   "err_booking_limit": "Sie haben bereits die maximale Anzahl anstehender Buchungen für diesen Termin erreicht. Bitte stornieren Sie eine bestehende Buchung oder warten Sie, bis eine vorüber ist.",
   "err_email_throttled": "Zu viele Buchungen von dieser E-Mail-Adresse in letzter Zeit. Bitte versuchen Sie es später erneut.",
   "err_required_field": "Pflichtfeld %q fehlt",
+  "err_questions_changed": "Die Buchungsfragen haben sich geändert. Lade die Seite neu und prüfe deine Antworten.",
   "err_required_checkbox": "%q muss angekreuzt werden",
   "err_invalid_option": "ungültige Option für %[1]q: %[2]q ist keine zulässige Auswahl",
   "assistant_unavailable": "Der Buchungsassistent ist derzeit nicht verfügbar. Bitte wählen Sie einen Termin im Kalender unten.",

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/i18n"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
@@ -35,15 +36,10 @@ var bookTmpl = template.Must(template.Must(template.New("book").Funcs(template.F
 	"supportedLocales": i18n.SupportedLocales,
 }).Parse(sharedPartialsSrc)).Parse(bookTmplSrc))
 
-type bookQuestion struct {
-	ID       string
-	Label    string
-	QType    string
-	Options  []string
-	Required bool
-}
-
 type bookPageData struct {
+	CanonicalURL     string
+	MaxGuests        int
+	CountConversions bool
 	PhoneChoice      bool
 	AccentColor      string
 	AccentForeground string
@@ -72,7 +68,7 @@ type bookPageData struct {
 	PriceCents     int    // raw price for the dataLayer conversion value (0 = free)
 	Currency       string // ISO 4217, lowercase
 	MaxFutureDays  int
-	Questions      []bookQuestion
+	Questions      []booking.IntakeQuestion
 	// AssistantEnabled shows the conversational-booking chat panel when the LLM layer is on.
 	AssistantEnabled bool
 	// AssistantDisclosure is the persistent AI-disclosure notice on the chat panel (Art. 50(1)).
@@ -96,7 +92,6 @@ type bookPageData struct {
 	GA4MeasurementID string        // native GA4 measurement id (validated G-XXXX); "" = off
 	DataLayerEnabled bool
 	DataLayerFields  template.JS // JSON array of enabled dataLayer field keys
-	QuestionsJSON    template.JS // {questionID: label} map for labelling answers in dataLayer
 	// Branding
 	BusinessName  string
 	LogoURL       string
@@ -151,7 +146,7 @@ func (h *Handler) displayHosts(ctx context.Context, etID, mode string) []hostDis
 		if err := rows.Scan(&name, &avatar); err != nil {
 			continue
 		}
-		out = append(out, hostDisplay{Name: name, Initial: firstRune(name), AvatarURL: avatar})
+		out = append(out, hostDisplay{Name: name, Initial: firstRune(name), AvatarURL: approvedAvatar(guestSite(ctx), avatar)})
 	}
 	// Round-robin shows the whole rotation team by default (stacked faces) — anyone in
 	// the pool might take the meeting. Showing only the top-priority host was misleading:
@@ -349,16 +344,20 @@ func (h *Handler) PublicEventType(w http.ResponseWriter, r *http.Request) {
 		allowPhoneCall                             bool
 		accentColor                                string
 	)
+	var maxGuests int
 	err := h.db.QueryRowContext(r.Context(), `
 		SELECT et.id, et.name, COALESCE(et.description, ''),
 		       et.duration_minutes, et.location_type, COALESCE(et.location_value, ''),
 		       et.max_future_days, et.min_notice_minutes, et.routing_mode, u.name, COALESCE(u.avatar_url, ''),
-		       et.price_cents, et.currency, et.msg_greeting, et.allow_phone_call, u.booking_accent
+		       et.price_cents, et.currency, et.msg_greeting, et.allow_phone_call, u.booking_accent,et.max_guests
 		FROM event_types et
 		JOIN users u ON u.id = et.user_id
 		WHERE et.slug = ? AND et.is_active = 1 AND et.is_public = 1`,
-		slug).Scan(&etID, &name, &description, &durMins, &locType, &locValue, &maxDays, &minNotice, &routingMode, &hostName, &avatarURL, &priceCents, &currency, &msgGreeting, &allowPhoneCall, &accentColor)
-	if errors.Is(err, sql.ErrNoRows) {
+		slug).Scan(&etID, &name, &description, &durMins, &locType, &locValue, &maxDays, &minNotice, &routingMode, &hostName, &avatarURL, &priceCents, &currency, &msgGreeting, &allowPhoneCall, &accentColor, &maxGuests)
+	if maxGuests > 0 && !h.inviteSenderReady(r.Context()) {
+		maxGuests = 0
+	}
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !h.siteEvent(r.Context(), slug, etID)) {
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
 	}
@@ -371,11 +370,14 @@ func (h *Handler) PublicEventType(w http.ResponseWriter, r *http.Request) {
 
 	hosts := h.displayHosts(r.Context(), etID, routingMode)
 	if len(hosts) == 0 {
-		hosts = []hostDisplay{{Name: hostName, AvatarURL: avatarURL}}
+		hosts = []hostDisplay{{Name: hostName, AvatarURL: approvedAvatar(guestSite(r.Context()), avatarURL)}}
 	}
 	// Absolutise relative asset paths so they resolve from a remote embedding page.
 	abs := func(p string) string {
 		if p != "" && strings.HasPrefix(p, "/") {
+			if site := guestSite(r.Context()); site != nil {
+				return site.Origin + p
+			}
 			return h.publicURL() + p
 		}
 		return p
@@ -390,6 +392,7 @@ func (h *Handler) PublicEventType(w http.ResponseWriter, r *http.Request) {
 	}
 
 	brand := h.loadBranding(r.Context())
+	accentColor = siteAccent(r.Context(), accentColor)
 	// The embed widget (a separate JS runtime on a third-party site, not server-rendered
 	// like book.html/manage.html) resolves its own locale client-side (navigator.language,
 	// or an explicit lang="" attribute on <calnode-booking>) and sends it as ?lang= here.
@@ -424,13 +427,15 @@ func (h *Handler) PublicEventType(w http.ResponseWriter, r *http.Request) {
 		"booking_accent_foreground": accentForeground(accentColor),
 		"location_label":            locationLabel(locType, locValue, loc),
 		"max_future_days":           maxDays,
+		"max_guests":                maxGuests,
+		"count_conversions":         countGuestConversions(r.Context(), priceCents),
 		// min_notice_label is the translated minimum-notice duration ("4 hours"), empty
 		// when the event type sets none. The widget needs it here because the /slots call
 		// it makes later carries no language of its own, and min_notice_minutes alone
 		// would leave it rebuilding a plural-aware label the server already has (#20).
 		"min_notice_minutes": minNotice,
 		"min_notice_label":   noticeLabel(minNotice, loc),
-		"assistant_enabled":  h.getLLM() != nil,
+		"assistant_enabled":  guestSite(r.Context()) == nil && h.getLLM() != nil,
 		"assistant_greeting": assistantGreeting(msgGreeting, loc),
 		"price_cents":        priceCents,
 		"currency":           currency,
@@ -465,17 +470,21 @@ func (h *Handler) BookPage(w http.ResponseWriter, r *http.Request) {
 		allowPhoneCall bool
 		accentColor    string
 	)
+	var maxGuests int
 	err := h.db.QueryRowContext(r.Context(), `
 		SELECT et.id, et.name, COALESCE(et.description, ''),
 		       et.duration_minutes, et.location_type, COALESCE(et.location_value, ''),
 		       et.max_future_days, et.min_notice_minutes, et.routing_mode, u.name, COALESCE(u.avatar_url, ''),
-		       et.price_cents, et.currency, et.msg_greeting, et.allow_phone_call, u.booking_accent
+		       et.price_cents, et.currency, et.msg_greeting, et.allow_phone_call, u.booking_accent,et.max_guests
 		FROM event_types et
 		JOIN users u ON u.id = et.user_id
 		WHERE et.slug = ? AND et.is_active = 1 AND et.is_public = 1`,
-		slug).Scan(&etID, &name, &description, &durMins, &locType, &locValue, &maxDays, &minNotice, &routingMode, &hostName, &avatarURL, &priceCents, &currency, &msgGreeting, &allowPhoneCall, &accentColor)
+		slug).Scan(&etID, &name, &description, &durMins, &locType, &locValue, &maxDays, &minNotice, &routingMode, &hostName, &avatarURL, &priceCents, &currency, &msgGreeting, &allowPhoneCall, &accentColor, &maxGuests)
+	if maxGuests > 0 && !h.inviteSenderReady(r.Context()) {
+		maxGuests = 0
+	}
 
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !h.siteEvent(r.Context(), slug, etID)) {
 		http.Error(w, "Page not found", http.StatusNotFound)
 		return
 	}
@@ -487,55 +496,32 @@ func (h *Handler) BookPage(w http.ResponseWriter, r *http.Request) {
 	accentColor = accentOrDefault(accentColor)
 
 	// Load active intake questions.
-	var questions []bookQuestion
-	qRows, qErr := h.db.QueryContext(r.Context(), `
-		SELECT id, label, type, COALESCE(options, '[]'), required
-		FROM event_type_questions
-		WHERE event_type_id = ?
-		ORDER BY position`, etID)
-	if qErr == nil {
-		defer qRows.Close()
-		for qRows.Next() {
-			var q bookQuestion
-			var optJSON string
-			var req int
-			if err := qRows.Scan(&q.ID, &q.Label, &q.QType, &optJSON, &req); err != nil {
-				h.logger.ErrorContext(r.Context(), "book page: scan question", "error", err)
-				continue
-			}
-			q.Required = req != 0
-			if err := json.Unmarshal([]byte(optJSON), &q.Options); err != nil || q.Options == nil {
-				q.Options = []string{}
-			}
-			questions = append(questions, q)
-		}
-		if err := qRows.Err(); err != nil {
-			h.logger.ErrorContext(r.Context(), "book page: questions query", "error", err)
-		}
+	questions, err := booking.LoadIntakeQuestions(r.Context(), h.db, etID)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "book page: load questions", "error", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
 	}
 
 	// Resolve the host face(s) by routing mode; fall back to the event-type owner
 	// if no hosts are configured (shouldn't happen post-backfill).
 	hosts := h.displayHosts(r.Context(), etID, routingMode)
 	if len(hosts) == 0 {
-		hosts = []hostDisplay{{Name: hostName, Initial: firstRune(hostName), AvatarURL: avatarURL}}
+		hosts = []hostDisplay{{Name: hostName, Initial: firstRune(hostName), AvatarURL: approvedAvatar(guestSite(r.Context()), avatarURL)}}
 	}
 	for i := range hosts {
 		hosts[i].Z = (len(hosts) - i) * 10
 	}
-	track := h.loadTrackingSettings(r.Context())
+	track := h.siteTracking(r.Context())
 	brand := h.loadBranding(r.Context())
+	accentColor = siteAccent(r.Context(), accentColor)
 	dlFields, _ := json.Marshal(track.DataLayerFields)
-	qmap := make(map[string]string, len(questions))
-	for _, q := range questions {
-		qmap[q.ID] = q.Label
-	}
-	qjson, _ := json.Marshal(qmap)
-
 	loc := h.resolveLocaleWithFallback(r, brand.FallbackLocale)
 	i18nJSON, _ := loc.JSON()
 
 	data := bookPageData{
+		MaxGuests:           maxGuests,
+		CountConversions:    countGuestConversions(r.Context(), priceCents),
 		PhoneChoice:         allowPhoneCall && onlineMeetingLocation(locType),
 		AccentColor:         accentColor,
 		AccentForeground:    accentForeground(accentColor),
@@ -561,7 +547,7 @@ func (h *Handler) BookPage(w http.ResponseWriter, r *http.Request) {
 		MaxFutureDays:       maxDays,
 		Questions:           questions,
 		BookingLogicJS:      template.JS(bookingLogicJS), // #nosec G203 -- our own bundled JS source constant, not user input
-		AssistantEnabled:    h.getLLM() != nil,
+		AssistantEnabled:    guestSite(r.Context()) == nil && h.getLLM() != nil,
 		AssistantDisclosure: loc.T("assistant_disclosure"),
 		AssistantGreeting:   assistantGreeting(msgGreeting, loc),
 		CSSVersion:          bookingCSSVersion,
@@ -571,7 +557,6 @@ func (h *Handler) BookPage(w http.ResponseWriter, r *http.Request) {
 		GA4MeasurementID: track.GA4MeasurementID,
 		DataLayerEnabled: track.DataLayerEnabled,
 		DataLayerFields:  template.JS(dlFields), // #nosec G203 -- json.Marshal output, which escapes <,>,& by default; safe for embedding in a <script> block
-		QuestionsJSON:    template.JS(qjson),    // #nosec G203 -- json.Marshal output, which escapes <,>,& by default; safe for embedding in a <script> block
 
 		BusinessName:  brand.BusinessName,
 		LogoURL:       brand.LogoURL,
@@ -584,6 +569,9 @@ func (h *Handler) BookPage(w http.ResponseWriter, r *http.Request) {
 		DemoMode:      h.demoMode,
 	}
 
+	if site := guestSite(r.Context()); site != nil {
+		data.CanonicalURL = site.Origin + "/book/" + slug
+	}
 	h.persistLangOverride(w, r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", publicCSP(track))

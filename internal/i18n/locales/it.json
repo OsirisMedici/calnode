@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Includi questa prenotazione nelle statistiche anonime.",
+  "guest_emails": "Ospiti aggiuntivi (massimo %d)",
+  "guest_hint": "Separa gli indirizzi con virgole. Ogni ospite riceverà un invito privato.",
+  "invalid_guest_list": "Controlla il limite e inserisci indirizzi diversi, escluso il tuo.",
+  "guest_name": "Ospite",
   "book_by_chat": "Prenota in chat",
   "close": "Chiudi",
   "assistant_greeting": "Ciao! Mi dica indicativamente quando vorrebbe incontrarci, ad esempio «martedì pomeriggio» o «la prossima settimana», e le troverò un orario. In alternativa può usare il calendario.",
@@ -150,6 +155,7 @@
   "err_booking_limit": "Hai già raggiunto il numero massimo di prenotazioni future per questo evento. Annulla una prenotazione esistente o attendi che sia passata prima di crearne un'altra.",
   "err_email_throttled": "Troppe prenotazioni recenti da questo indirizzo email. Riprova più tardi.",
   "err_required_field": "manca il campo obbligatorio %q",
+  "err_questions_changed": "Le domande di prenotazione sono cambiate. Ricarica la pagina e controlla le risposte.",
   "err_required_checkbox": "%q deve essere selezionato",
   "err_invalid_option": "opzione non valida per %[1]q: %[2]q non è una scelta consentita",
   "assistant_unavailable": "L'assistente di prenotazione non è disponibile al momento. Scelga un orario dal calendario qui sotto.",

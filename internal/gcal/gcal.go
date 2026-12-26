@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -87,6 +88,8 @@ func (c *Client) DecryptState(state string) (string, error) {
 	return string(b), err
 }
 
+var ErrNoAccountIdentity = errors.New("gcal: Google did not identify the primary calendar")
+
 // Exchange converts an auth code into OAuth tokens and persists them for userID. Captures the
 // connected account's email so a user can connect several Google accounts (each a distinct
 // row); re-connecting the same account updates its row rather than duplicating it.
@@ -98,13 +101,17 @@ func (c *Client) Exchange(ctx context.Context, userID, code, calendarID string) 
 	if calendarID == "" {
 		calendarID = "primary"
 	}
-	email := c.fetchAccountEmail(ctx, tok) // best-effort; "" on failure
+	email := c.fetchAccountEmail(ctx, tok)
+	// An empty identity could overwrite another unknown account and route
+	// its pending events to the wrong Google user.
+	if email == "" {
+		return ErrNoAccountIdentity
+	}
 	return c.saveToken(ctx, userID, calendarID, email, tok)
 }
 
 // fetchAccountEmail returns the connected account's email — the primary calendar's id is the
-// account email. Best-effort: returns "" on any error (the connection still works; only
-// dedup/display degrade). Avoids needing extra OAuth scopes.
+// account email. An empty result prevents saving an unidentified account.
 func (c *Client) fetchAccountEmail(ctx context.Context, tok *oauth2.Token) string {
 	hc := oauth2.NewClient(ctx, c.config.TokenSource(ctx, tok))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiBase+"/calendars/primary", nil)
@@ -169,15 +176,7 @@ func (c *Client) buildClient(ctx context.Context, userID, accessEnc, refreshEnc,
 		expiry = time.Now().Add(-time.Second)
 	}
 	tok := &oauth2.Token{AccessToken: string(access), RefreshToken: refresh, Expiry: expiry}
-	saving := &oauthstore.SavingTokenSource{
-		Inner: oauth2.ReuseTokenSource(nil, c.config.TokenSource(ctx, tok)),
-		Save: func(ctx context.Context, t *oauth2.Token) error {
-			return c.saveToken(ctx, userID, calID, accountEmail, t)
-		},
-		Logger: c.logger,
-		LogMsg: "gcal: failed to persist refreshed token",
-		UserID: userID,
-	}
+	saving := oauthstore.RefreshSource(c.db, c.key, c.logger, userID, "google", accountEmail, accessEnc, tok, c.config.TokenSource(ctx, tok))
 	return oauth2.NewClient(ctx, saving), nil
 }
 
@@ -271,6 +270,13 @@ func (c *Client) freeBusyConnections(ctx context.Context, userID string) ([]fbCo
 // DestinationClient returns an authorized http.Client for writing events
 // (is_destination = 1). Returns (nil, "", nil) if no such connection exists.
 func (c *Client) DestinationClient(ctx context.Context, userID string) (*http.Client, string, error) {
+	if email, calID, ok := calendar.EventDestination(ctx); ok {
+		hc, err := c.clientForAccount(ctx, userID, email)
+		if hc == nil && err == nil {
+			err = calendar.ErrReauthRequired
+		}
+		return hc, calID, err
+	}
 	return c.httpClient(ctx, userID, -1, 1)
 }
 

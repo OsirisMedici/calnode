@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Include this booking in anonymous statistics.",
+  "guest_emails": "Additional guests (up to %d)",
+  "guest_hint": "Separate email addresses with commas. Each guest gets a private invitation.",
+  "invalid_guest_list": "Check the guest limit and enter unique email addresses. Leave out your own address.",
+  "guest_name": "Guest",
   "book_by_chat": "Book by chat",
   "close": "Close",
   "assistant_greeting": "Hi! Tell me roughly when you'd like to meet — e.g. \"Tuesday afternoon\" or \"next week\" — and I'll find a time. You can always use the calendar instead.",
@@ -156,6 +161,7 @@
   "err_booking_limit": "You already have the maximum number of upcoming bookings for this event. Please cancel an existing booking or wait until one has passed before booking again.",
   "err_email_throttled": "Too many bookings from this email address recently. Please try again later.",
   "err_required_field": "required field %q is missing",
+  "err_questions_changed": "The booking questions changed. Reload the page and review your answers.",
   "err_required_checkbox": "%q must be checked",
   "err_invalid_option": "invalid option for %[1]q: %[2]q is not an allowed choice",
 

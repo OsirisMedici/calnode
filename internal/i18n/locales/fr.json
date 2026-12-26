@@ -1,4 +1,9 @@
 {
+  "count_conversion": "Inclure cette réservation dans les statistiques anonymes.",
+  "guest_emails": "Invités supplémentaires (maximum %d)",
+  "guest_hint": "Séparez les adresses par des virgules. Chaque personne recevra une invitation privée.",
+  "invalid_guest_list": "Vérifiez la limite et indiquez des adresses distinctes, sans la vôtre.",
+  "guest_name": "Invité",
   "book_by_chat": "Réserver par chat",
   "close": "Fermer",
   "assistant_greeting": "Bonjour ! Dites-moi approximativement quand vous souhaitez nous rencontrer, par exemple « mardi après-midi » ou « la semaine prochaine », et je trouverai un créneau. Vous pouvez aussi utiliser le calendrier.",
@@ -150,6 +155,7 @@
   "err_booking_limit": "Vous avez déjà atteint le nombre maximum de réservations à venir pour cet événement. Annulez une réservation existante ou attendez qu'elle soit passée avant d'en créer une nouvelle.",
   "err_email_throttled": "Trop de réservations récentes depuis cette adresse e-mail. Veuillez réessayer plus tard.",
   "err_required_field": "le champ obligatoire %q est manquant",
+  "err_questions_changed": "Les questions de réservation ont changé. Rechargez la page et vérifiez vos réponses.",
   "err_required_checkbox": "%q doit être coché",
   "err_invalid_option": "option non valide pour %[1]q : %[2]q n'est pas un choix autorisé",
   "assistant_unavailable": "L'assistant de réservation n'est pas disponible pour le moment. Choisissez un créneau dans le calendrier ci-dessous.",

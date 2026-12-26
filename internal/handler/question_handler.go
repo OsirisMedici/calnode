@@ -16,6 +16,7 @@ import (
 
 // questionJSON is the API representation of an event-type intake question.
 type questionJSON struct {
+	Revision    string   `json:"revision"`
 	ID          string   `json:"id"`
 	EventTypeID string   `json:"event_type_id"`
 	Label       string   `json:"label"`
@@ -42,7 +43,7 @@ func (h *Handler) ListQuestions(w http.ResponseWriter, r *http.Request) {
 	var etID string
 	err := h.db.QueryRowContext(r.Context(),
 		`SELECT id FROM event_types WHERE slug = ? AND is_active = 1 AND is_public = 1`, slug).Scan(&etID)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !h.siteEvent(r.Context(), slug, etID)) {
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
 	}
@@ -205,6 +206,7 @@ func (h *Handler) CreateQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := &questionJSON{
+		Revision:    booking.QuestionRevision(id, req.Label, req.Type, req.Options, req.Required),
 		ID:          id,
 		EventTypeID: etID,
 		Label:       req.Label,
@@ -315,6 +317,7 @@ func (h *Handler) UpdateQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	current.Revision = booking.QuestionRevision(current.ID, current.Label, current.Type, current.Options, current.Required)
 	h.logForeignEventTypeChange(r.Context(), "update_question", etID, ownerID, user)
 	h.writeJSON(w, http.StatusOK, current)
 }
@@ -414,6 +417,7 @@ func scanQuestion(s questionScanner) (*questionJSON, error) {
 	if optRaw.Valid && optRaw.String != "" {
 		_ = json.Unmarshal([]byte(optRaw.String), &q.Options)
 	}
+	q.Revision = booking.QuestionRevision(q.ID, q.Label, q.Type, q.Options, q.Required)
 	return &q, nil
 }
 
@@ -431,14 +435,7 @@ func (e *answerError) Error() string { return e.msg }
 
 // validateAnswers is the HTTP wrapper: it runs validateAnswersCore and translates the
 // result into a status code (400 for client-fault answer errors, 500 otherwise).
-func (h *Handler) validateAnswers(w http.ResponseWriter, r *http.Request, eventTypeID string, loc *i18n.Locale, rawAnswers []struct {
-	QuestionID string `json:"question_id"`
-	Value      string `json:"value"`
-}) ([]booking.Answer, error) {
-	in := make([]booking.Answer, len(rawAnswers))
-	for i, a := range rawAnswers {
-		in[i] = booking.Answer{QuestionID: a.QuestionID, Value: a.Value}
-	}
+func (h *Handler) validateAnswers(w http.ResponseWriter, r *http.Request, eventTypeID string, loc *i18n.Locale, in []booking.Answer) ([]booking.Answer, error) {
 	out, err := h.validateAnswersCore(r.Context(), eventTypeID, in, loc)
 	if err != nil {
 		var ae *answerError
@@ -470,50 +467,29 @@ func checkboxTicked(v string) bool {
 // questions and returns the canonical answer slice. Shared by the REST booking handler
 // and the MCP create_booking tool — no HTTP coupling. Client-fault problems are
 // returned as *answerError; DB failures as plain wrapped errors.
-// loc translates the two client-fault messages a real booker can actually trigger
-// (required field missing, invalid select option). The other two (unknown/duplicate
-// question_id) are only reachable from a malformed client, so they stay English as API
-// diagnostics. A nil loc is fine — i18n.Locale.T falls back to English — which is what
-// the MCP tool path passes when the caller has no browser locale.
+// Guest-facing errors, including stale forms, use the booker’s locale. A nil
+// locale falls back to English. Malformed API requests keep English diagnostics.
 func (h *Handler) validateAnswersCore(ctx context.Context, eventTypeID string, rawAnswers []booking.Answer, loc *i18n.Locale) ([]booking.Answer, error) {
-	// Load all questions for this event type (label included for error messages).
-	rows, err := h.db.QueryContext(ctx, `
-		SELECT id, label, type, options, required
-		FROM event_type_questions WHERE event_type_id = ?`, eventTypeID)
+	items, err := booking.LoadIntakeQuestions(ctx, h.db, eventTypeID)
 	if err != nil {
 		return nil, fmt.Errorf("validate answers: load questions: %w", err)
 	}
-	defer rows.Close()
-
-	type question struct {
-		id       string
-		label    string
-		qtype    string
-		options  []string
-		required bool
-	}
-	questions := map[string]question{}
-	for rows.Next() {
-		var q question
-		var optRaw sql.NullString
-		var reqInt int
-		if err := rows.Scan(&q.id, &q.label, &q.qtype, &optRaw, &reqInt); err != nil {
-			return nil, fmt.Errorf("validate answers: scan: %w", err)
-		}
-		q.required = reqInt != 0
-		if optRaw.Valid && optRaw.String != "" {
-			_ = json.Unmarshal([]byte(optRaw.String), &q.options)
-		}
-		questions[q.id] = q
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("validate answers: rows: %w", err)
+	questions := make(map[string]booking.IntakeQuestion, len(items))
+	for _, q := range items {
+		questions[q.ID] = q
 	}
 
 	// Index submitted answers by question_id; reject duplicates and unknown IDs.
 	submitted := map[string]string{}
 	for _, a := range rawAnswers {
-		if _, ok := questions[a.QuestionID]; !ok {
+		q, ok := questions[a.QuestionID]
+		// Older integrations may omit revisions on non-consent answers.
+		// Never infer what wording an affirmative checkbox approved.
+		if (a.Revision != "" && (!ok || a.Revision != q.Revision)) ||
+			(a.Revision == "" && q.Type == "checkbox" && checkboxTicked(a.Value)) {
+			return nil, &answerError{loc.T("err_questions_changed")}
+		}
+		if !ok {
 			return nil, &answerError{fmt.Sprintf("unknown question_id %q", a.QuestionID)}
 		}
 		if _, dup := submitted[a.QuestionID]; dup {
@@ -523,9 +499,9 @@ func (h *Handler) validateAnswersCore(ctx context.Context, eventTypeID string, r
 	}
 
 	// Validate each question.
-	var out []booking.Answer
-	for _, q := range questions {
-		val, answered := submitted[q.id]
+	out := make([]booking.Answer, 0, len(rawAnswers))
+	for _, q := range items {
+		val, answered := submitted[q.ID]
 
 		// Checkboxes are normalised and required-checked here rather than by the generic
 		// rule below, because "no" is a non-empty answer: the generic rule sees it as
@@ -534,38 +510,38 @@ func (h *Handler) validateAnswersCore(ctx context.Context, eventTypeID string, r
 		// stored value identical whichever surface produced it — the booking page sent
 		// "yes"/"no", the embed widget sent "Yes" or omitted the answer entirely, and MCP
 		// callers send whatever the model picked.
-		if q.qtype == "checkbox" {
+		if q.Type == "checkbox" {
 			ticked := answered && checkboxTicked(val)
-			if q.required && !ticked {
-				return nil, &answerError{loc.Tf("err_required_checkbox", q.label)}
+			if q.Required && !ticked {
+				return nil, &answerError{loc.Tf("err_required_checkbox", q.Label)}
 			}
 			if answered {
 				canonical := "no"
 				if ticked {
 					canonical = "yes"
 				}
-				out = append(out, booking.Answer{QuestionID: q.id, Value: canonical})
+				out = append(out, booking.Answer{QuestionID: q.ID, Revision: q.Revision, Value: canonical})
 			}
 			continue
 		}
 
-		if q.required && (!answered || strings.TrimSpace(val) == "") {
-			return nil, &answerError{loc.Tf("err_required_field", q.label)}
+		if q.Required && (!answered || strings.TrimSpace(val) == "") {
+			return nil, &answerError{loc.Tf("err_required_field", q.Label)}
 		}
-		if q.qtype == "select" && answered && val != "" {
+		if q.Type == "select" && answered && val != "" {
 			valid := false
-			for _, opt := range q.options {
+			for _, opt := range q.Options {
 				if opt == val {
 					valid = true
 					break
 				}
 			}
 			if !valid {
-				return nil, &answerError{loc.Tf("err_invalid_option", q.label, val)}
+				return nil, &answerError{loc.Tf("err_invalid_option", q.Label, val)}
 			}
 		}
 		if answered {
-			out = append(out, booking.Answer{QuestionID: q.id, Value: val})
+			out = append(out, booking.Answer{QuestionID: q.ID, Revision: q.Revision, Value: val})
 		}
 	}
 	return out, nil

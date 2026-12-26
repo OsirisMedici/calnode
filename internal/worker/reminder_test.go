@@ -37,8 +37,8 @@ func TestWorker_sendsReminderForConfirmedBooking(t *testing.T) {
 		`INSERT INTO event_types (id, user_id, slug, name, duration_minutes)
 		 VALUES ('et-r1','host-01','rem-test-1','Reminder Meeting',30)`)
 	database.ExecContext(ctx,
-		`INSERT INTO bookings (id, event_type_id, host_id, start_at, end_at, status)
-		 VALUES ('bk-r1','et-r1','host-01',?,?,'confirmed')`, bookingStart, bookingStart)
+		`INSERT INTO bookings (id, event_type_id, host_id, start_at, end_at, status, location_type, location_value)
+		 VALUES ('bk-r1','et-r1','host-01',?,?,'confirmed','zoom','https://zoom.us/s/123?zak=private')`, bookingStart, bookingStart)
 	database.ExecContext(ctx,
 		`INSERT INTO booking_attendees (id, booking_id, name, email, iana_timezone, is_organizer)
 		 VALUES ('att-r1','bk-r1','Alice','alice@example.com','UTC',1)`)
@@ -65,6 +65,10 @@ func TestWorker_sendsReminderForConfirmedBooking(t *testing.T) {
 	}
 	if msg.Text == "" {
 		t.Error("Text body is empty")
+	}
+
+	if strings.Contains(msg.HTML+msg.Text, "zoom.us") {
+		t.Error("legacy host controls leaked into reminder")
 	}
 
 	var jobStatus string

@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -119,14 +118,6 @@ func (h *Handler) mcpListEventTypes(ctx context.Context, _ *mcp.CallToolRequest,
 
 // ── get_event_type ───────────────────────────────────────────────────────────
 
-type eventTypeQuestion struct {
-	ID       string   `json:"id"`
-	Label    string   `json:"label"`
-	Type     string   `json:"type"`
-	Options  []string `json:"options,omitempty"`
-	Required bool     `json:"required"`
-}
-
 type eventTypeHostBrief struct {
 	Name      string `json:"name"`
 	AvatarURL string `json:"avatar_url,omitempty"`
@@ -137,17 +128,17 @@ type getEventTypeIn struct {
 }
 
 type getEventTypeOut struct {
-	ID              string               `json:"id"`
-	Name            string               `json:"name"`
-	Description     string               `json:"description,omitempty"`
-	DurationMinutes int                  `json:"duration_minutes"`
-	LocationType    string               `json:"location_type"`
-	Hosts           []eventTypeHostBrief `json:"hosts,omitempty"`
-	Questions       []eventTypeQuestion  `json:"questions"`
+	ID              string                   `json:"id"`
+	Name            string                   `json:"name"`
+	Description     string                   `json:"description,omitempty"`
+	DurationMinutes int                      `json:"duration_minutes"`
+	LocationType    string                   `json:"location_type"`
+	Hosts           []eventTypeHostBrief     `json:"hosts,omitempty"`
+	Questions       []booking.IntakeQuestion `json:"questions"`
 }
 
 func (h *Handler) mcpGetEventType(ctx context.Context, _ *mcp.CallToolRequest, in getEventTypeIn) (*mcp.CallToolResult, getEventTypeOut, error) {
-	out := getEventTypeOut{ID: in.EventTypeID, Questions: []eventTypeQuestion{}}
+	out := getEventTypeOut{ID: in.EventTypeID, Questions: []booking.IntakeQuestion{}}
 	var etID string
 	var isActive int
 	err := h.db.QueryRowContext(ctx, `
@@ -158,30 +149,10 @@ func (h *Handler) mcpGetEventType(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, getEventTypeOut{}, fmt.Errorf("event type not found: %s", in.EventTypeID)
 	}
 
-	// Intake questions, in form order. Materialize fully before the host queries below
-	// — the single-connection pool can't run a second query while this cursor is open.
-	rows, err := h.db.QueryContext(ctx, `
-		SELECT id, label, type, COALESCE(options, ''), required
-		FROM event_type_questions WHERE event_type_id = ? ORDER BY position, id`, etID)
+	out.Questions, err = booking.LoadIntakeQuestions(ctx, h.db, etID)
 	if err != nil {
 		return nil, getEventTypeOut{}, fmt.Errorf("load questions: %w", err)
 	}
-	func() {
-		defer rows.Close()
-		for rows.Next() {
-			var q eventTypeQuestion
-			var opts string
-			var req int
-			if err := rows.Scan(&q.ID, &q.Label, &q.Type, &opts, &req); err != nil {
-				continue
-			}
-			q.Required = req != 0
-			if opts != "" {
-				_ = json.Unmarshal([]byte(opts), &q.Options)
-			}
-			out.Questions = append(out.Questions, q)
-		}
-	}()
 
 	// Configured hosts (display names), so an agent knows who the booking is with.
 	if hosts, err := h.resolveEventTypeHosts(ctx, etID); err == nil {
@@ -362,18 +333,13 @@ func (h *Handler) slugForEventTypeID(ctx context.Context, id string) string {
 
 // ── create_booking ───────────────────────────────────────────────────────────
 
-type mcpAnswer struct {
-	QuestionID string `json:"question_id"`
-	Value      string `json:"value"`
-}
-
 type createBookingIn struct {
-	EventTypeID   string      `json:"event_type_id" jsonschema:"the event type slug (from list_event_types)"`
-	SlotStart     string      `json:"slot_start" jsonschema:"the slot's exact start as RFC3339, taken from get_available_slots"`
-	AttendeeName  string      `json:"attendee_name"`
-	AttendeeEmail string      `json:"attendee_email"`
-	Timezone      string      `json:"timezone,omitempty" jsonschema:"attendee IANA timezone; defaults to UTC"`
-	Answers       []mcpAnswer `json:"answers,omitempty" jsonschema:"answers to the event type's intake questions, if any are required"`
+	EventTypeID   string           `json:"event_type_id" jsonschema:"the event type slug (from list_event_types)"`
+	SlotStart     string           `json:"slot_start" jsonschema:"the slot's exact start as RFC3339, taken from get_available_slots"`
+	AttendeeName  string           `json:"attendee_name"`
+	AttendeeEmail string           `json:"attendee_email"`
+	Timezone      string           `json:"timezone,omitempty" jsonschema:"attendee IANA timezone; defaults to UTC"`
+	Answers       []booking.Answer `json:"answers,omitempty" jsonschema:"answers to the event type's intake questions, if any are required"`
 }
 
 func (h *Handler) mcpCreateBooking(ctx context.Context, _ *mcp.CallToolRequest, in createBookingIn) (*mcp.CallToolResult, bookingJSON, error) {
@@ -389,18 +355,15 @@ func (h *Handler) mcpCreateBooking(ctx context.Context, _ *mcp.CallToolRequest, 
 		return nil, bookingJSON{}, fmt.Errorf("slot_start must be RFC3339 (e.g. 2026-06-15T09:00:00Z)")
 	}
 
-	raw := make([]booking.Answer, len(in.Answers))
-	for i, a := range in.Answers {
-		raw[i] = booking.Answer{QuestionID: a.QuestionID, Value: a.Value}
-	}
-
 	// Shared creation path (also used by the conversational booking assistant + REST).
 	// Locale intentionally left unset (defaults to English at the DB layer) — an MCP
 	// caller is an agent/automation, not a browser with a resolved page locale.
 	b, err := h.createBookingForSlug(ctx, in.EventTypeID, startAt,
-		booking.Attendee{Name: in.AttendeeName, Email: in.AttendeeEmail, IANATimezone: tz}, raw)
+		booking.Attendee{Name: in.AttendeeName, Email: in.AttendeeEmail, IANATimezone: tz}, in.Answers)
 	if err != nil {
 		switch {
+		case errors.Is(err, booking.ErrQuestionsChanged):
+			return nil, bookingJSON{}, errors.New("booking questions changed, call get_event_type and review the new questions with the attendee")
 		case errors.Is(err, errCalendarUnavailable):
 			return nil, bookingJSON{}, errCalendarUnavailable
 		case errors.Is(err, errEventTypeNotFound):

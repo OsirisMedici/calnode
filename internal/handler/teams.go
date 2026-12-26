@@ -43,12 +43,13 @@ type teamMemberJSON struct {
 }
 
 type teamJSON struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	Slug        string           `json:"slug"`
-	CreatedAt   string           `json:"created_at"`
-	MemberCount int              `json:"member_count"`
-	Members     []teamMemberJSON `json:"members,omitempty"`
+	DirectoryURLs []string         `json:"directory_urls"`
+	ID            string           `json:"id"`
+	Name          string           `json:"name"`
+	Slug          string           `json:"slug"`
+	CreatedAt     string           `json:"created_at"`
+	MemberCount   int              `json:"member_count"`
+	Members       []teamMemberJSON `json:"members,omitempty"`
 }
 
 // CreateTeam handles POST /v1/teams (admin). Body: {name, slug?}.
@@ -95,7 +96,7 @@ func (h *Handler) CreateTeam(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	h.writeJSON(w, http.StatusCreated, teamJSON{ID: id, Name: req.Name, Slug: slug, CreatedAt: now, MemberCount: 0})
+	h.writeJSON(w, http.StatusCreated, teamJSON{DirectoryURLs: h.directoryURLs("team", slug, id), ID: id, Name: req.Name, Slug: slug, CreatedAt: now, MemberCount: 0})
 }
 
 // ListTeams handles GET /v1/teams (admin) — teams with member counts.
@@ -107,7 +108,7 @@ func (h *Handler) ListTeams(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := h.db.QueryContext(r.Context(), `
 		SELECT t.id, t.name, t.slug, t.created_at, COUNT(tm.user_id)
-		FROM teams t LEFT JOIN team_members tm ON tm.team_id = t.id
+		FROM teams t LEFT JOIN team_members tm ON tm.team_id = t.id AND tm.user_id NOT IN `+ravenServiceUserIDs+`
 		GROUP BY t.id, t.name, t.slug, t.created_at
 		ORDER BY t.name ASC`)
 	if err != nil {
@@ -123,6 +124,7 @@ func (h *Handler) ListTeams(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&t.ID, &t.Name, &t.Slug, &t.CreatedAt, &t.MemberCount); err != nil {
 			continue
 		}
+		t.DirectoryURLs = h.directoryURLs("team", t.Slug, t.ID)
 		out = append(out, t)
 	}
 	h.writeJSON(w, http.StatusOK, map[string]any{"items": out})
@@ -154,7 +156,7 @@ func (h *Handler) GetTeam(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.db.QueryContext(r.Context(), `
 		SELECT u.id, u.name, u.email, COALESCE(u.avatar_url,''), tm.routing_priority, u.archived_at
 		FROM team_members tm JOIN users u ON u.id = tm.user_id
-		WHERE tm.team_id = ?
+		WHERE tm.team_id = ? AND u.id NOT IN `+ravenServiceUserIDs+`
 		ORDER BY tm.routing_priority ASC, u.name ASC`, id)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "get team members", "error", err)
@@ -174,6 +176,7 @@ func (h *Handler) GetTeam(w http.ResponseWriter, r *http.Request) {
 		t.Members = append(t.Members, m)
 	}
 	t.MemberCount = len(t.Members)
+	t.DirectoryURLs = h.directoryURLs("team", t.Slug, t.ID)
 	h.writeJSON(w, http.StatusOK, t)
 }
 
@@ -289,30 +292,24 @@ func (h *Handler) AddTeamMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var archivedAt sql.NullString
-	if err := h.db.QueryRowContext(r.Context(), `SELECT archived_at FROM users WHERE id = ?`, req.UserID).Scan(&archivedAt); errors.Is(err, sql.ErrNoRows) {
-		h.writeError(w, http.StatusBadRequest, "user not found")
-		return
-	} else if err != nil {
-		h.logger.ErrorContext(r.Context(), "add team member: user lookup", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	if archivedAt.Valid {
-		h.writeError(w, http.StatusBadRequest, "cannot add an archived member to a team")
-		return
-	}
-
-	if _, err := h.db.ExecContext(r.Context(), `
-		INSERT INTO team_members (id, team_id, user_id, role, routing_priority)
-		VALUES (?, ?, ?, 'member', ?)`,
-		uid.New(), teamID, req.UserID, req.RoutingPriority); err != nil {
+	// The member may be archived while an administrator has the page open.
+	// Check membership and insert in the same statement.
+	res, err := h.db.ExecContext(r.Context(), `
+  INSERT INTO team_members (id,team_id,user_id,role,routing_priority)
+  SELECT ?,?,id,'member',? FROM users WHERE id=? AND archived_at IS NULL AND id NOT IN `+ravenServiceUserIDs+`
+  AND EXISTS(SELECT 1 FROM users a WHERE a.id=? AND a.archived_at IS NULL AND a.is_admin=1)`,
+		uid.New(), teamID, req.RoutingPriority, req.UserID, admin.ID)
+	if err != nil {
 		if db.IsUniqueViolation(err) {
 			h.writeError(w, http.StatusConflict, "that user is already in this team")
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "add team member", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		h.writeError(w, http.StatusBadRequest, "cannot add an unavailable or archived member to a team")
 		return
 	}
 	h.GetTeam(w, r)
@@ -337,7 +334,7 @@ func (h *Handler) UpdateTeamMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := h.db.ExecContext(r.Context(),
-		`UPDATE team_members SET routing_priority = ? WHERE team_id = ? AND user_id = ?`,
+		`UPDATE team_members SET routing_priority = ? WHERE team_id = ? AND user_id = ? AND user_id NOT IN `+ravenServiceUserIDs,
 		*req.RoutingPriority, teamID, userID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "update team member", "error", err)

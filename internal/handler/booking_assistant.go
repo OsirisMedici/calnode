@@ -95,9 +95,21 @@ type assistantResponse struct {
 	Fallback bool              `json:"fallback,omitempty"` // true → client should use the slot picker
 }
 
+// Pin the event across LLM calls. A slug can be reassigned to a different
+// client while the assistant waits for the model.
+type assistantEventKey struct{}
+
 // BookingAssistant handles POST /v1/event-types/{slug}/assistant (public, rate-limited).
 func (h *Handler) BookingAssistant(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
+	if len(h.sites.ByEvent) > 0 {
+		var id string
+		if err := h.db.QueryRowContext(r.Context(), "SELECT id FROM event_types WHERE slug=?", slug).Scan(&id); err != nil || h.sites.ByEvent[id] != nil {
+			http.NotFound(w, r)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), assistantEventKey{}, id))
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req assistantRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -268,23 +280,17 @@ func (h *Handler) assistantSystemPrompt(ctx context.Context, slug, tz, lang stri
 
 	// Required-question list so the model knows what to collect before booking.
 	var qLines []string
-	rows, qErr := h.db.QueryContext(ctx, `
-		SELECT id, label, type, COALESCE(options, ''), required
-		FROM event_type_questions WHERE event_type_id = ? ORDER BY position, id`, et.ID)
-	if qErr == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var id, label, qtype, opts string
-			var req int
-			if rows.Scan(&id, &label, &qtype, &opts, &req) != nil {
-				continue
-			}
-			line := fmt.Sprintf("- %q (question_id=%s, type=%s%s)", label, id, qtype, map[bool]string{true: ", REQUIRED", false: ""}[req != 0])
-			if opts != "" {
-				line += " options=" + opts
-			}
-			qLines = append(qLines, line)
+	items, err := booking.LoadIntakeQuestions(ctx, h.db, et.ID)
+	if err != nil {
+		return "", false
+	}
+	for _, q := range items {
+		line := fmt.Sprintf("- %q (question_id=%s, revision=%s, type=%s%s)", q.Label, q.ID, q.Revision, q.Type, map[bool]string{true: ", REQUIRED", false: ""}[q.Required])
+		if len(q.Options) > 0 {
+			opts, _ := json.Marshal(q.Options)
+			line += " options=" + string(opts)
 		}
+		qLines = append(qLines, line)
 	}
 	questions := "none"
 	if len(qLines) > 0 {
@@ -347,6 +353,7 @@ func (h *Handler) assistantTools() []llm.Tool {
 								"type": "object",
 								"properties": map[string]any{
 									"question_id": map[string]any{"type": "string"},
+									"revision":    map[string]any{"type": "string", "description": "Copy the exact revision of the question the guest answered"},
 									"value":       map[string]any{"type": "string"},
 								},
 							},
@@ -394,13 +401,10 @@ func (h *Handler) runAssistantTool(ctx context.Context, slug, tz, lang, name, ar
 
 	case "book":
 		var args struct {
-			SlotStart string `json:"slot_start"`
-			Name      string `json:"name"`
-			Email     string `json:"email"`
-			Answers   []struct {
-				QuestionID string `json:"question_id"`
-				Value      string `json:"value"`
-			} `json:"answers"`
+			SlotStart string           `json:"slot_start"`
+			Name      string           `json:"name"`
+			Email     string           `json:"email"`
+			Answers   []booking.Answer `json:"answers"`
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return "error: invalid arguments", nil
@@ -412,12 +416,8 @@ func (h *Handler) runAssistantTool(ctx context.Context, slug, tz, lang, name, ar
 		if err != nil {
 			return "error: slot_start must be an exact RFC3339 time from find_available_slots", nil
 		}
-		raw := make([]booking.Answer, len(args.Answers))
-		for i, a := range args.Answers {
-			raw[i] = booking.Answer{QuestionID: a.QuestionID, Value: a.Value}
-		}
 		b, err := h.createBookingForSlug(ctx, slug, startAt,
-			booking.Attendee{Name: args.Name, Email: args.Email, IANATimezone: tz, Locale: lang}, raw)
+			booking.Attendee{Name: args.Name, Email: args.Email, IANATimezone: tz, Locale: lang}, args.Answers)
 		if err != nil {
 			return "error: " + assistantBookError(err), nil
 		}
@@ -433,6 +433,8 @@ func (h *Handler) runAssistantTool(ctx context.Context, slug, tz, lang, name, ar
 // the model can relay.
 func assistantBookError(err error) string {
 	switch {
+	case errors.Is(err, booking.ErrQuestionsChanged):
+		return i18n.Default().T("err_questions_changed")
 	case errors.Is(err, errCalendarUnavailable):
 		return errCalendarUnavailable.Error()
 	case errors.Is(err, errEventTypeNotFound):

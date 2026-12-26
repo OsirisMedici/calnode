@@ -80,7 +80,8 @@ type eventTypeChildren struct {
 //     of a new draft, and an archived copy would be invisible in the default list.
 //   - slug is regenerated, because it is UNIQUE.
 //
-// Everything else is copied verbatim, price_cents and currency included. Zeroing a
+// Only eligible team assignments carry over to the draft. Everything else is
+// copied verbatim, price_cents and currency included. Zeroing a
 // price would be the more dangerous default: the operator would see a familiar event
 // type, publish it, and start taking free bookings for a paid meeting.
 func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
@@ -139,23 +140,23 @@ func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
 		  location_type, location_value, allow_phone_call,
 		  routing_mode, rr_strategy,
 		  buffer_before_minutes, buffer_after_minutes,
-		  min_notice_minutes, max_future_days, max_active_bookings, seat_limit,
+		  min_notice_minutes, max_future_days, max_active_bookings, max_guests, seat_limit,
 		  is_active, is_public, show_taken_slots, archived_at,
 		  msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, msg_greeting,
 		  subj_confirmation, subj_cancellation, subj_reschedule, subj_reminder,
 		  price_cents, currency, invite_delivery, display_order)
 		SELECT
-		  ?, user_id, team_id, ?, name, description,
+		  ?, user_id, CASE WHEN `+eligibleAssignedTeam+` THEN et.team_id END, ?, name, description,
 		  duration_minutes, slot_interval_minutes,
 		  location_type, location_value, allow_phone_call,
 		  routing_mode, rr_strategy,
 		  buffer_before_minutes, buffer_after_minutes,
-		  min_notice_minutes, max_future_days, max_active_bookings, seat_limit,
+		  min_notice_minutes, max_future_days, max_active_bookings, max_guests, seat_limit,
 		  0, is_public, show_taken_slots, NULL,
 		  msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, msg_greeting,
 		  subj_confirmation, subj_cancellation, subj_reschedule, subj_reminder,
 		  price_cents, currency, invite_delivery, display_order
-		FROM event_types WHERE id = ?`, newID, newSlug, srcID); err != nil {
+		FROM event_types AS et WHERE et.id = ?`, newID, newSlug, srcID); err != nil {
 		h.logger.ErrorContext(r.Context(), "duplicate event type: copy row", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -189,6 +190,7 @@ func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
 	}
 	et.setOwnership(user, ownerID) // the copy belongs to the source's owner
 	h.logForeignEventTypeChange(r.Context(), "duplicate", newID, ownerID, user)
+	h.setBookingURL(et)
 	h.writeJSON(w, http.StatusCreated, et)
 }
 

@@ -2,8 +2,7 @@
 // not a calendar: each host connects their OWN Zoom account via OAuth (so the meeting is
 // hosted by the assigned host and concurrent bookings across a team don't collide), and a
 // Zoom-located booking gets a real meeting minted under that host's account. Tokens live in
-// calendar_connections with provider='zoom' (check_conflicts=0, is_destination=0 — it is
-// not a calendar), encrypted with the server key.
+// zoom_connections, encrypted with the server key.
 package zoom
 
 import (
@@ -13,10 +12,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -107,8 +106,8 @@ func (c *Client) Disconnect(ctx context.Context, userID string) error {
 	return err
 }
 
-// saveToken encrypts and upserts a Zoom OAuth token for userID (one row per user). Zoom
-// rotates refresh tokens, so this also runs after a refresh.
+// saveToken replaces an OAuth grant. A reconnect changes created_at so an in-flight
+// recovery cannot adopt a meeting after its grant has been replaced.
 func (c *Client) saveToken(ctx context.Context, userID string, tok *oauth2.Token) error {
 	accessEnc, err := secret.Encrypt(c.key, tok.AccessToken)
 	if err != nil {
@@ -131,7 +130,7 @@ func (c *Client) saveToken(ctx context.Context, userID string, tok *oauth2.Token
 		ON CONFLICT(user_id) DO UPDATE SET
 		    access_token_enc = excluded.access_token_enc,
 		    refresh_token_enc = excluded.refresh_token_enc,
-		    expiry_at = excluded.expiry_at`,
+		    expiry_at = excluded.expiry_at, created_at = excluded.created_at`,
 		userID, accessEnc, refreshEnc, expiryStr, now); err != nil {
 		return fmt.Errorf("zoom: save token: %w", err)
 	}
@@ -169,19 +168,15 @@ func (c *Client) authedClient(ctx context.Context, userID string) (*http.Client,
 		}
 	}
 	tok := &oauth2.Token{AccessToken: access, RefreshToken: refresh, Expiry: expiry}
-	src := oauth2.ReuseTokenSource(nil, c.config.TokenSource(ctx, tok))
-	saving := &oauthstore.SavingTokenSource{
-		Inner:  src,
-		Save:   func(ctx context.Context, t *oauth2.Token) error { return c.saveToken(ctx, userID, t) },
-		Logger: c.logger,
-		LogMsg: "zoom: persist refreshed token",
-		UserID: userID,
-	}
-	return oauth2.NewClient(ctx, saving), nil
+	saving := oauthstore.RefreshSource(c.db, c.key, c.logger, userID, "zoom", "", accessEnc, tok, c.config.TokenSource(ctx, tok))
+	client := oauth2.NewClient(ctx, saving)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client, nil
 }
 
 // MeetingParams describes a meeting to create.
 type MeetingParams struct {
+	BookingID       string // set only after reserving a zoom_booking_sync claim
 	Topic           string
 	Start           time.Time
 	DurationMinutes int
@@ -198,7 +193,7 @@ func (c *Client) CreateMeeting(ctx context.Context, userID string, p MeetingPara
 	if cl == nil {
 		return "", "", fmt.Errorf("zoom: user %s is not connected", userID)
 	}
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"topic":      p.Topic,
 		"type":       2, // scheduled
 		"start_time": p.Start.UTC().Format("2006-01-02T15:04:05Z"),
@@ -208,7 +203,17 @@ func (c *Client) CreateMeeting(ctx context.Context, userID string, p MeetingPara
 			"join_before_host": true,
 			"waiting_room":     false,
 		},
-	})
+	}
+	if p.BookingID != "" {
+		marker, err := c.prepareRecovery(ctx, cl, userID, p)
+		if err != nil {
+			return "", "", err
+		}
+		if marker != "" {
+			payload["agenda"] = marker
+		}
+	}
+	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.apiBase+"/users/me/meetings", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := cl.Do(req)
@@ -217,8 +222,7 @@ func (c *Client) CreateMeeting(ctx context.Context, userID string, p MeetingPara
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<10))
-		return "", "", fmt.Errorf("zoom: create meeting returned %d: %s", resp.StatusCode, b)
+		return "", "", fmt.Errorf("zoom: create meeting returned %d", resp.StatusCode)
 	}
 	var out struct {
 		ID      json.Number `json:"id"`
@@ -231,7 +235,7 @@ func (c *Client) CreateMeeting(ctx context.Context, userID string, p MeetingPara
 	// The host-only start_url is never a substitute for an attendee link.
 	id, idErr := out.ID.Int64()
 	join, parseErr := url.Parse(out.JoinURL)
-	if idErr != nil || id <= 0 || parseErr != nil || join.Scheme != "https" || join.Hostname() == "" || join.User != nil {
+	if idErr != nil || id <= 0 || parseErr != nil || join.Scheme != "https" || !validJoinURL(join, out.ID.String()) {
 		return "", "", fmt.Errorf("zoom: missing or invalid meeting id or join URL")
 	}
 	return out.JoinURL, out.ID.String(), nil
@@ -243,12 +247,9 @@ func (c *Client) UpdateMeeting(ctx context.Context, userID, meetingID string, st
 	if meetingID == "" {
 		return nil
 	}
-	cl, err := c.authedClient(ctx, userID)
+	cl, err := c.meetingClient(ctx, userID, meetingID)
 	if err != nil {
 		return err
-	}
-	if cl == nil {
-		return fmt.Errorf("zoom: user %s is not connected", userID)
 	}
 	changes := map[string]any{
 		"start_time": start.UTC().Format("2006-01-02T15:04:05Z"),
@@ -269,8 +270,7 @@ func (c *Client) UpdateMeeting(ctx context.Context, userID, meetingID string, st
 	defer resp.Body.Close()
 	// 204 No Content on success.
 	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<10))
-		return fmt.Errorf("zoom: update meeting returned %d: %s", resp.StatusCode, b)
+		return fmt.Errorf("zoom: update meeting returned %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -281,12 +281,9 @@ func (c *Client) DeleteMeeting(ctx context.Context, userID, meetingID string) er
 	if meetingID == "" {
 		return nil
 	}
-	cl, err := c.authedClient(ctx, userID)
+	cl, err := c.meetingClient(ctx, userID, meetingID)
 	if err != nil {
 		return err
-	}
-	if cl == nil {
-		return fmt.Errorf("zoom: user %s is not connected", userID)
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, c.apiBase+"/meetings/"+meetingID, nil)
 	resp, err := cl.Do(req)
@@ -298,8 +295,59 @@ func (c *Client) DeleteMeeting(ctx context.Context, userID, meetingID string) er
 		return nil
 	}
 	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<10))
-		return fmt.Errorf("zoom: delete meeting returned %d: %s", resp.StatusCode, b)
+		return fmt.Errorf("zoom: delete meeting returned %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func validJoinURL(u *url.URL, id string) bool {
+	if u.Path != "/j/"+id || !validGuestURL(u) {
+		return false
+	}
+	// Provider responses have a narrower contract than pasted attendee URLs.
+	for key := range u.Query() {
+		if key != "pwd" && key != "omn" {
+			return false
+		}
+	}
+	return true
+}
+
+// GuestLocation filters legacy bookings as well as manual links. A Zoom
+// start URL grants host controls even when entered in a generic URL field.
+func GuestLocation(kind, value string) string {
+	u, err := url.Parse(strings.TrimSpace(value))
+	if kind != "zoom" && (err != nil || !zoomHost(u)) {
+		return value
+	}
+	if err != nil || !validGuestURL(u) {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+func validGuestURL(u *url.URL) bool {
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" || !zoomHost(u) {
+		return false
+	}
+	path := strings.Split(u.Path, "/")
+	if len(path) != 3 || (path[1] != "j" && path[1] != "my" && path[1] != "w") ||
+		path[2] == "" || path[2] == "." || path[2] == ".." || strings.Contains(path[2], "\\") {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || u.Fragment != "" {
+		return false
+	}
+	for key := range query {
+		if strings.EqualFold(key, "zak") {
+			return false
+		}
+	}
+	return true
+}
+
+func zoomHost(u *url.URL) bool {
+	host := strings.ToLower(u.Hostname())
+	return host == "zoom.us" || strings.HasSuffix(host, ".zoom.us") || host == "zoomgov.com" || strings.HasSuffix(host, ".zoomgov.com")
 }

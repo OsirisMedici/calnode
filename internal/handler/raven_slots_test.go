@@ -183,14 +183,14 @@ func TestPublicSlotsSharedCalendarDirection(t *testing.T) {
 	}
 }
 
-// A stale provider entry for a cancelled booking must be subtracted only
-// when it belongs to this host, even if its stored offset differs from UTC.
+// An anonymous provider interval remains busy even when a cancelled booking
+// matches it in UTC. Neither a shared calendar nor a host match proves identity.
 func TestPublicSlotsCancelledExternalEventOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		want int
 	}{
-		{"own", http.StatusCreated},
+		{"own", http.StatusConflict},
 		{"other", http.StatusConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/calnode/calnode/internal/i18n"
 	"github.com/calnode/calnode/internal/mailer"
+	"github.com/calnode/calnode/internal/zoom"
 )
 
 // SendTestEmail handles POST /v1/event-types/{slug}/test-email.
@@ -38,19 +40,19 @@ func (h *Handler) SendTestEmail(w http.ResponseWriter, r *http.Request) {
 
 	// Load the event type, its owner and its custom messages (verifies the caller may
 	// edit it first).
-	var ownerID, ownerName, ownerEmail, etName string
+	var eventID, ownerID, ownerName, ownerEmail, etName, locType string
 	var durationMinutes int
 	var locVal, msgConf, msgCancel, msgResched, msgRemind sql.NullString
 	var subjConf, subjCancel, subjResched, subjRemind sql.NullString
 	err := h.db.QueryRowContext(r.Context(), `
-		SELECT et.user_id, u.name, u.email,
-		       et.name, et.duration_minutes, et.location_value,
+		SELECT et.id, et.user_id, u.name, u.email,
+		       et.name, et.duration_minutes, COALESCE(et.location_type,''), et.location_value,
 		       et.msg_confirmation, et.msg_cancellation, et.msg_reschedule, et.msg_reminder,
 		       et.subj_confirmation, et.subj_cancellation, et.subj_reschedule, et.subj_reminder
 		FROM event_types et
 		JOIN users u ON u.id = et.user_id
 		WHERE et.slug = ?`, slug).
-		Scan(&ownerID, &ownerName, &ownerEmail, &etName, &durationMinutes, &locVal,
+		Scan(&eventID, &ownerID, &ownerName, &ownerEmail, &etName, &durationMinutes, &locType, &locVal,
 			&msgConf, &msgCancel, &msgResched, &msgRemind,
 			&subjConf, &subjCancel, &subjResched, &subjRemind)
 	if err == sql.ErrNoRows || (err == nil && !canManageEventType(user, ownerID)) {
@@ -92,6 +94,7 @@ func (h *Handler) SendTestEmail(w http.ResponseWriter, r *http.Request) {
 
 	d := mailer.BookingData{
 		BookingID:         "preview-test",
+		EventTypeID:       eventID,
 		EventTypeName:     etName,
 		EventTypeSlug:     slug,
 		HostName:          ownerName,
@@ -103,16 +106,19 @@ func (h *Handler) SendTestEmail(w http.ResponseWriter, r *http.Request) {
 		EndAt:             end,
 		PreviousStartAt:   start.AddDate(0, 0, -1), // for reschedule preview
 		PreviousEndAt:     end.AddDate(0, 0, -1),
-		LocationValue:     locVal.String,
+		LocationValue:     zoom.GuestLocation(locType, locVal.String),
 		BaseURL:           h.publicURL(),
 		CustomNote:        customNote,
 		SubjectOverride:   customSubject,
+	}
+	if site := h.sites.ByEvent[eventID]; site != nil {
+		d.Locale = i18n.Get(site.Locale)
 	}
 	h.applyBranding(r.Context(), &d)
 
 	subject, body, html, _ := mailer.RenderBody(req.Type, d)
 	if strings.HasPrefix(body, "(template render error:") {
-		h.logger.ErrorContext(r.Context(), "test email: template render failed", "body", body)
+		h.logger.ErrorContext(r.Context(), "test email: template render failed", "type", req.Type)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}

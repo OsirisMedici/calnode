@@ -32,7 +32,7 @@ func (h *Handler) TransferEventType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var eligible int
-	err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM event_type_hosts h JOIN users u ON u.id=h.user_id WHERE h.event_type_id=? AND h.user_id=? AND h.role='required' AND u.archived_at IS NULL`, id, body.NewOwnerID).Scan(&eligible)
+	err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM event_type_hosts h JOIN users u ON u.id=h.user_id WHERE h.event_type_id=? AND h.user_id=? AND h.role='required' AND u.archived_at IS NULL AND u.id NOT IN `+ravenServiceUserIDs, id, body.NewOwnerID).Scan(&eligible)
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return

@@ -438,6 +438,16 @@
 							{#if b.attendees && b.attendees.length > 0}
 								<div class="font-medium">{b.attendees[0].name}</div>
 								<div class="text-xs text-muted-foreground">{b.attendees[0].email}</div>
+								{#each b.attendees.slice(1) as guest}
+									<div class="text-xs text-muted-foreground">
+										{guest.email}
+										{#if b.status === 'confirmed'}
+											{#if guest.rsvp_status === 'accepted'} · {$t('bookings.badge.guestAccepted')}
+											{:else if guest.rsvp_status === 'tentative'} · {$t('bookings.badge.guestMaybe')}
+											{:else if guest.rsvp_status === 'declined'} · {$t('bookings.badge.guestDeclined')}{/if}
+										{/if}
+									</div>
+								{/each}
 							{:else}
 								<span class="text-muted-foreground">{$t('common.emDash')}</span>
 							{/if}

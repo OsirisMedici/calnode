@@ -21,6 +21,9 @@ func IsReauthErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, ErrReauthRequired) {
+		return true
+	}
 	var re *oauth2.RetrieveError
 	if errors.As(err, &re) {
 		switch re.ErrorCode {

@@ -586,3 +586,58 @@ func TestInviteDelivery_bookingJSONReportsMode(t *testing.T) {
 		t.Errorf("list bookings: %d — %s; want it to contain %s", rec.Code, rec.Body.String(), want)
 	}
 }
+
+func TestInviteDelivery_onlyPrimaryCalendarInvitesBooker(t *testing.T) {
+	f := newInviteFixture(t, true)
+	if rec := f.createEventType(t, "intro", booking.InviteByCalendar); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := f.h.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, host := range []string{"second", "replacement"} {
+		exec(`INSERT INTO users (id,email,name,iana_timezone) VALUES (?,?,?,'UTC')`, host, host+"@hosts.invalid", host)
+		exec(`INSERT INTO calendar_connections
+            (id,user_id,provider,access_token_enc,calendar_id,check_conflicts,is_destination,created_at)
+            VALUES (?,?,'google','e','primary',1,1,'2026-01-01T00:00:00Z')`, host, host)
+	}
+	exec(`INSERT INTO availability_rules (id,user_id,day_of_week,start_time,end_time)
+          SELECT 'second-'||id,'second',day_of_week,start_time,end_time FROM availability_rules`)
+	exec(`INSERT INTO event_type_hosts(id,event_type_id,user_id,role,priority)
+          SELECT 'second-seat',id,'second','required',2 FROM event_types WHERE slug='intro'`)
+	id, _ := f.book(t, "intro")
+	assertPrivateCopies := func(want int) {
+		t.Helper()
+		events := f.cal.events()
+		if len(events) != want || events[0].OrganizerEmail != inviteBookerEmail {
+			t.Fatalf("want primary invite and %d copies, got %+v", want-1, events)
+		}
+		for _, e := range events[1:] {
+			if e.OrganizerEmail != "" {
+				t.Fatal("secondary calendar invited the booker")
+			}
+		}
+	}
+	assertPrivateCopies(2)
+	exec("UPDATE booking_hosts SET external_event_id=NULL WHERE booking_id=? AND is_primary=0", id)
+	exec("UPDATE bookings SET created_at=? WHERE id=?", time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), id)
+	f.h.reconcileCreations(context.Background(), f.h.getCal())
+	assertPrivateCopies(3)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/bookings/"+id+"/reassign", strings.NewReader(`{"from_host_id":"second","host_id":"replacement"}`))
+	req.SetPathValue("id", id)
+	req.Header.Set("X-API-Key", f.apiKey)
+	rec := httptest.NewRecorder()
+	f.h.RequireAuth(f.h.ReassignBooking)(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	f.waitFor(t, "replacement@hosts.invalid", 1)
+	assertPrivateCopies(4)
+	if strings.Count(strings.Join(f.mail.recipients(), ","), inviteBookerEmail) != 1 {
+		t.Fatal("secondary change sent a duplicate confirmation")
+	}
+}

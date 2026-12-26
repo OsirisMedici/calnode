@@ -116,6 +116,7 @@ func (h *Handler) GetMe(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
 		"booking_accent": accent,
 		"handle":         handleOut.String,
+		"directory_urls": h.directoryURLs("u", handleOut.String, user.ID),
 		"id":             user.ID,
 		"email":          user.Email,
 		"name":           user.Name,
@@ -326,6 +327,7 @@ func (h *Handler) PatchMe(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
 		"booking_accent": accent,
 		"handle":         handle.String,
+		"directory_urls": h.directoryURLs("u", handle.String, user.ID),
 		"id":             user.ID,
 		"email":          user.Email,
 		"name":           current.Name,

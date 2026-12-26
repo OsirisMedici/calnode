@@ -16,6 +16,15 @@ import (
 // reached, it falls back to the seeded connection_calendars rows — the picker keeps working
 // offline, just without newly added collections.
 func (c *Client) ListCalendars(ctx context.Context, userID, accountEmail string) ([]calendar.CalendarInfo, error) {
+	return c.listCalendars(ctx, userID, accountEmail, true)
+}
+
+// ListCalendarsForWrite avoids promoting a stale cached permission during an outage.
+func (c *Client) ListCalendarsForWrite(ctx context.Context, userID, accountEmail string) ([]calendar.CalendarInfo, error) {
+	return c.listCalendars(ctx, userID, accountEmail, false)
+}
+
+func (c *Client) listCalendars(ctx context.Context, userID, accountEmail string, allowCached bool) ([]calendar.CalendarInfo, error) {
 	var username, pwEnc, boundCalURL, homeURL string
 	err := c.db.QueryRowContext(ctx, `
 		SELECT COALESCE(account_email,''), access_token_enc, calendar_id, COALESCE(caldav_home_url,'')
@@ -33,6 +42,9 @@ func (c *Client) ListCalendars(ctx context.Context, userID, accountEmail string)
 		if cals, lerr := c.listLive(ctx, username, pwEnc, boundCalURL, homeURL); lerr == nil {
 			return cals, nil
 		} else {
+			if !allowCached || calendar.IsReauthErr(lerr) {
+				return nil, lerr
+			}
 			c.logger.Warn("caldav: live calendar list failed, using stored selection", "user_id", userID, "error", lerr)
 		}
 	}
@@ -66,10 +78,7 @@ func (c *Client) listLive(ctx context.Context, username, pwEnc, boundCalURL, hom
 				name = "Calendar"
 			}
 		}
-		// CalDAV exposes exactly the collections the user configured, and they configured
-		// them precisely so Calnode could write there - so unlike Google/Microsoft there is
-		// no read-only case to detect here.
-		out = append(out, calendar.CalendarInfo{ID: u, Name: name, Primary: u == boundCalURL, Writable: true})
+		out = append(out, calendar.CalendarInfo{ID: u, Name: name, Primary: u == boundCalURL, Writable: p.writable()})
 	}
 	return out, nil
 }

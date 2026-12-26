@@ -181,6 +181,8 @@ func TestFreeBusy_onlyCheckConflictsConnections(t *testing.T) {
 func TestFreeBusy_rejectsIncompleteCalendarResponse(t *testing.T) {
 	for _, body := range []string{
 		`{"calendars":{}}`,
+		`{"calendars":{"primary":{}}}`,
+		`{"calendars":{"primary":{"busy":[{"start":"2026-06-15T11:00:00Z","end":"2026-06-15T10:00:00Z"}]}}}`,
 		`{"calendars":{"primary":{"errors":[{"reason":"notFound"}],"busy":[]}}}`,
 		`{"calendars":{"primary":{"busy":[{"start":"invalid","end":"2026-06-15T10:00:00Z"}]}}}`,
 	} {

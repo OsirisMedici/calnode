@@ -30,10 +30,16 @@ func (h *Handler) ArchiveUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tx := h.beginMemberAdmin(w, r, &actor)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+
 	var targetIsAdmin, targetIsOwner int
 	var archivedAt sql.NullString
-	err := h.db.QueryRowContext(r.Context(),
-		`SELECT is_admin, is_owner, archived_at FROM users WHERE id = ?`, targetID).
+	err := tx.QueryRowContext(r.Context(),
+		`SELECT is_admin, is_owner, archived_at FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, targetID).
 		Scan(&targetIsAdmin, &targetIsOwner, &archivedAt)
 	if err == sql.ErrNoRows {
 		h.writeError(w, http.StatusNotFound, "user not found")
@@ -59,10 +65,11 @@ func (h *Handler) ArchiveUser(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var upcoming int
-	if err := h.db.QueryRowContext(r.Context(), `
-		SELECT COUNT(*) FROM bookings
-		WHERE host_id = ? AND status != 'cancelled' AND end_at > ?`,
-		targetID, now).Scan(&upcoming); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `
+		SELECT COUNT(*) FROM bookings b
+		WHERE (b.host_id = ? OR EXISTS(SELECT 1 FROM booking_hosts bh WHERE bh.booking_id=b.id AND bh.user_id=?))
+		  AND b.status != 'cancelled' AND julianday(b.end_at) > julianday(?)`,
+		targetID, targetID, now).Scan(&upcoming); err != nil {
 		h.logger.ErrorContext(r.Context(), "archive user: count bookings", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -72,14 +79,6 @@ func (h *Handler) ArchiveUser(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("this member has %d upcoming booking(s); reassign or cancel them before archiving", upcoming))
 		return
 	}
-
-	tx, err := h.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		h.logger.ErrorContext(r.Context(), "archive user: begin tx", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	defer tx.Rollback() //nolint:errcheck
 
 	if _, err := tx.ExecContext(r.Context(),
 		`UPDATE users SET archived_at = ?, archived_by = ? WHERE id = ?`, now, actor.ID, targetID); err != nil {
@@ -114,10 +113,16 @@ func (h *Handler) RestoreUser(w http.ResponseWriter, r *http.Request) {
 	}
 	targetID := r.PathValue("id")
 
+	tx := h.beginMemberAdmin(w, r, &actor)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+
 	var targetIsAdmin int
 	var archivedAt, archivedBy sql.NullString
-	err := h.db.QueryRowContext(r.Context(),
-		`SELECT is_admin, archived_at, archived_by FROM users WHERE id = ?`, targetID).
+	err := tx.QueryRowContext(r.Context(),
+		`SELECT is_admin, archived_at, archived_by FROM users WHERE id = ? AND id NOT IN `+ravenServiceUserIDs, targetID).
 		Scan(&targetIsAdmin, &archivedAt, &archivedBy)
 	if err == sql.ErrNoRows {
 		h.writeError(w, http.StatusNotFound, "user not found")
@@ -145,9 +150,13 @@ func (h *Handler) RestoreUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if _, err := h.db.ExecContext(r.Context(),
+	if _, err := tx.ExecContext(r.Context(),
 		`UPDATE users SET archived_at = NULL, archived_by = NULL WHERE id = ?`, targetID); err != nil {
 		h.logger.ErrorContext(r.Context(), "restore user: update", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}

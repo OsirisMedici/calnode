@@ -5,6 +5,10 @@ why there are two, and how to configure them for self-hosting (today) and for
 managed hosting (later). If you only ever serve one domain, you can stop after
 the TL;DR.
 
+For several client brands on a shared instance, see [Client booking sites](raven/guest-operations.md).
+The optional `CALNODE_GUEST_SITES` mapping assigns individual events to guest domains.
+`PUBLIC_BASE_URL` remains the default for unassigned events.
+
 ## TL;DR
 
 | You want… | Set | Result |
