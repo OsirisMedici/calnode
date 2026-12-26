@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/calnode/calnode/internal/uid"
 )
@@ -22,8 +23,11 @@ type EventHost struct {
 // Archived members are skipped so they're never offered or assigned.
 func (h *Handler) resolveEventTypeHosts(ctx context.Context, eventTypeID string) ([]EventHost, error) {
 	rows, err := h.db.QueryContext(ctx, `
-		SELECT eth.user_id, eth.role, eth.priority
+		SELECT eth.user_id,
+		       CASE WHEN et.routing_mode='priority' AND eth.role='required' THEN 'rotation' ELSE eth.role END,
+		       eth.priority
 		FROM event_type_hosts eth
+		JOIN event_types et ON et.id=eth.event_type_id
 		JOIN users u ON u.id = eth.user_id
 		WHERE eth.event_type_id = ? AND u.archived_at IS NULL
 		ORDER BY eth.priority ASC, eth.user_id ASC`, eventTypeID)
@@ -40,6 +44,21 @@ func (h *Handler) resolveEventTypeHosts(ctx context.Context, eventTypeID string)
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// Optional hosts never gate a booking. Skip them individually if their local
+// schedule cannot be read or the requested time is outside working hours.
+func (h *Handler) availableOptionalHosts(ctx context.Context, eventID string, optional []string, start, end time.Time) []string {
+	var available []string
+	for _, id := range optional {
+		ok, err := h.hostAvailableAt(ctx, id, eventID, start, end)
+		if err != nil {
+			h.logger.WarnContext(ctx, "optional host schedule unavailable", "host_id", id, "error", err)
+		} else if ok {
+			available = append(available, id)
+		}
+	}
+	return available
 }
 
 // canManageEventType is the one rule for who may change an event type: its owner, or

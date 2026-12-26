@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/db"
@@ -260,6 +262,20 @@ func (h *Handler) loadReminders(ctx context.Context, etID string, et *eventTypeJ
 // validReminderHours is the allowed set of hours_before values.
 var validReminderHours = map[int]bool{1: true, 2: true, 4: true, 8: true, 12: true, 24: true, 48: true, 72: true, 168: true}
 
+// All scheduling fields are converted to time.Duration. A negative value or
+// overflow can invert a buffer, permit past starts or cause the grid to go backwards.
+func validTimingPolicy(days *int, minutes ...*int) bool {
+	if days != nil && (*days < 0 || int64(*days) > math.MaxInt64/int64(24*time.Hour)) {
+		return false
+	}
+	for _, m := range minutes {
+		if m != nil && (*m < 0 || int64(*m) > math.MaxInt64/int64(time.Minute)) {
+			return false
+		}
+	}
+	return true
+}
+
 // CreateEventType handles POST /v1/event-types.
 func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
@@ -275,6 +291,7 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		LocationType        *string `json:"location_type"`
 		LocationValue       *string `json:"location_value"`
 		RoutingMode         *string `json:"routing_mode"`
+		RRStrategy          *string `json:"rr_strategy"`
 		BufferBeforeMinutes *int    `json:"buffer_before_minutes"`
 		BufferAfterMinutes  *int    `json:"buffer_after_minutes"`
 		MinNoticeMinutes    *int    `json:"min_notice_minutes"`
@@ -294,6 +311,10 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MaxActiveBookings != nil && *req.MaxActiveBookings < 0 {
 		h.writeError(w, http.StatusBadRequest, "max_active_bookings cannot be negative (0 = unlimited)")
+		return
+	}
+	if !validTimingPolicy(req.MaxFutureDays, req.BufferBeforeMinutes, req.BufferAfterMinutes, req.MinNoticeMinutes, &req.DurationMinutes, req.SlotIntervalMinutes) {
+		h.writeError(w, http.StatusBadRequest, "timing values cannot be negative or exceed the supported duration")
 		return
 	}
 	if req.DurationMinutes <= 0 {
@@ -333,6 +354,14 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 	routingMode := "fixed"
 	if req.RoutingMode != nil {
 		routingMode = *req.RoutingMode
+	}
+	strategy := "even"
+	if req.RRStrategy != nil {
+		strategy = *req.RRStrategy
+		if strategy != "even" && strategy != "soonest" && strategy != "priority" {
+			h.writeError(w, http.StatusBadRequest, "rr_strategy must be 'even', 'soonest', or 'priority'")
+			return
+		}
 	}
 	bufBefore, bufAfter, minNotice, maxFuture := 0, 0, 0, 60
 	if req.BufferBeforeMinutes != nil {
@@ -384,13 +413,13 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO event_types
 		  (id, user_id, slug, name, description, duration_minutes,
 		   slot_interval_minutes, location_type, location_value, allow_phone_call,
-		   routing_mode, buffer_before_minutes, buffer_after_minutes,
+		   routing_mode, rr_strategy, buffer_before_minutes, buffer_after_minutes,
 		   min_notice_minutes, max_future_days, max_active_bookings, show_taken_slots, invite_delivery,
 		   msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, display_order)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, user.ID, req.Slug, req.Name, req.Description,
 		req.DurationMinutes, slotInterval, locType, req.LocationValue, req.AllowPhoneCall != nil && *req.AllowPhoneCall,
-		routingMode, bufBefore, bufAfter, minNotice, maxFuture, maxActive, showTaken, inviteDelivery,
+		routingMode, strategy, bufBefore, bufAfter, minNotice, maxFuture, maxActive, showTaken, inviteDelivery,
 		defaultMsgConfirmation, defaultMsgCancellation, defaultMsgReschedule, defaultMsgReminder, req.DisplayOrder)
 	if err != nil {
 		if db.IsUniqueViolation(err) {
@@ -406,11 +435,14 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Seed the owner as the single required host (Normal). Keeps host resolution
-	// uniform — every event type has at least one host from creation.
+	// A round-robin needs at least one rotation candidate to offer any slots.
+	role := "required"
+	if routingMode == "round_robin" {
+		role = "rotation"
+	}
 	if _, err = tx.ExecContext(r.Context(), `
 		INSERT INTO event_type_hosts (id, event_type_id, user_id, role, priority)
-		VALUES (?, ?, ?, 'required', 0)`, uid.New(), id, user.ID); err != nil {
+		VALUES (?, ?, ?, ?, 0)`, uid.New(), id, user.ID, role); err != nil {
 		h.logger.ErrorContext(r.Context(), "create event type: seed host", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -540,6 +572,10 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validTimingPolicy(req.MaxFutureDays, req.BufferBeforeMinutes, req.BufferAfterMinutes, req.MinNoticeMinutes, req.DurationMinutes, req.SlotIntervalMinutes) {
+		h.writeError(w, http.StatusBadRequest, "timing values cannot be negative or exceed the supported duration")
+		return
+	}
 	// Validate reminders list before touching the DB.
 	if req.Reminders != nil {
 		for _, hb := range req.Reminders {
@@ -598,10 +634,10 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RoutingMode != nil {
 		switch *req.RoutingMode {
-		case "fixed", "round_robin", "collective":
+		case "fixed", "round_robin", "collective", "priority":
 			set("routing_mode", *req.RoutingMode)
 		default:
-			h.writeError(w, http.StatusBadRequest, "routing_mode must be 'fixed', 'round_robin', or 'collective'")
+			h.writeError(w, http.StatusBadRequest, "routing_mode must be 'fixed', 'round_robin', 'collective', or 'priority'")
 			return
 		}
 	}

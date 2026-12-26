@@ -6,7 +6,9 @@ package calendar
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"sort"
 	"time"
@@ -17,6 +19,7 @@ import (
 // CreateEventParams holds the data needed to create a calendar event. Provider-
 // agnostic: AddMeet requests the provider's online-meeting (Google Meet / Teams).
 type CreateEventParams struct {
+	BookingID      string // stable for retries of the same host event, empty for legacy callers
 	Summary        string
 	Description    string
 	Location       string // optional; e.g. the meeting link on secondary hosts' events
@@ -24,6 +27,17 @@ type CreateEventParams struct {
 	OrganizerName  string
 	OrganizerEmail string
 	AddMeet        bool
+}
+
+// EventKey keeps a booking's retries on the same provider resource. Hosts sharing
+// one calendar still need distinct events. Lowercase hex is valid in a Google
+// event ID, a Graph transactionId and a CalDAV resource path.
+func (p CreateEventParams) EventKey(hostID string) string {
+	if p.BookingID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("calnode-event-v1\x00" + p.BookingID + "\x00" + hostID))
+	return hex.EncodeToString(sum[:])
 }
 
 // CalendarInfo is one calendar the provider exposes for a connected account.
@@ -439,37 +453,58 @@ func (s *Service) CreateEvent(ctx context.Context, userID string, p CreateEventP
 // providerForEvent resolves the provider an existing event belongs to: the stamped
 // provider recorded at creation (empty for rows written before stamping), else one
 // that recognizes its id (EventRecognizer), else the user's destination provider.
-// Returns nil if none. A stamped provider that is no longer registered falls through
-// to recognition and destination rather than stranding the event.
-func (s *Service) providerForEvent(ctx context.Context, userID, eventID, storedProvider string) Provider {
-	if storedProvider != "" {
-		if pr := s.providers[storedProvider]; pr != nil {
-			return pr
+// A known provider that is unavailable must leave the event pending for a
+// retry. An unrelated provider can return 404 on delete, hiding an orphan.
+func (s *Service) providerForEvent(ctx context.Context, userID, eventID, storedProvider string) (Provider, error) {
+	if eventID == "" {
+		return nil, nil
+	}
+	pr := s.providers[storedProvider]
+	switch storedProvider {
+	case "google", "microsoft", "caldav":
+		if pr == nil {
+			return nil, errors.New("calendar: original event provider unavailable")
 		}
+		// Google and Microsoft use the host's destination credentials.
+		// CalDAV can locate a non-destination connection by the event URL.
+		check := pr.HasDestination
+		if storedProvider == "caldav" {
+			check = pr.Connected
+		}
+		if ok, err := check(ctx, userID); err != nil {
+			return nil, err
+		} else if !ok {
+			return nil, errors.New("calendar: original event connection unavailable")
+		}
+	}
+	if pr != nil {
+		return pr, nil
 	}
 	for _, name := range s.ProviderNames() {
 		if r, ok := s.providers[name].(EventRecognizer); ok && r.RecognizesEvent(eventID) {
-			return s.providers[name]
+			return s.providers[name], nil
 		}
 	}
-	return s.providerForDestination(ctx, userID)
+	return s.providerForDestination(ctx, userID), nil
 }
 
 // UpdateEvent moves an event. calendarID is the one recorded at creation; provider is
 // the stamped provider recorded alongside it ("" for pre-stamp rows: recognition, then
 // the user's current destination).
 func (s *Service) UpdateEvent(ctx context.Context, userID, calendarID, eventID, provider string, start, end time.Time) error {
-	if pr := s.providerForEvent(ctx, userID, eventID, provider); pr != nil {
-		return pr.UpdateEvent(ctx, userID, calendarID, eventID, start, end)
+	pr, err := s.providerForEvent(ctx, userID, eventID, provider)
+	if err != nil || pr == nil {
+		return err
 	}
-	return nil
+	return pr.UpdateEvent(ctx, userID, calendarID, eventID, start, end)
 }
 
 // CancelEvent deletes an event. calendarID and provider are the ones recorded at
 // creation; provider "" falls back as for UpdateEvent.
 func (s *Service) CancelEvent(ctx context.Context, userID, calendarID, eventID, provider string) error {
-	if pr := s.providerForEvent(ctx, userID, eventID, provider); pr != nil {
-		return pr.CancelEvent(ctx, userID, calendarID, eventID)
+	pr, err := s.providerForEvent(ctx, userID, eventID, provider)
+	if err != nil || pr == nil {
+		return err
 	}
-	return nil
+	return pr.CancelEvent(ctx, userID, calendarID, eventID)
 }

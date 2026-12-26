@@ -96,3 +96,22 @@ func TestBookingData_Brand(t *testing.T) {
 		t.Errorf("Brand() set = %q; want Acme", got)
 	}
 }
+
+// A shared calendar event can have more readers than the attendee's email.
+// The manage URL must remain usable in that email alone.
+func TestGuestReceiptStaysOutOfSharedCalendars(t *testing.T) {
+	d := sampleBookingData()
+	d.ManageURL = "https://booking.example.com/manage/guestsecret"
+	if !strings.Contains(renderHTML(htmlConfirmOrg, d), d.ManageURL) {
+		t.Fatal("attendee email missing manage link")
+	}
+	for name, payload := range map[string]string{
+		"Google":  d.GoogleCalURL(),
+		"Outlook": d.OutlookCalURL(),
+		"ICS":     string(BuildICS(d, "REQUEST")),
+	} {
+		if strings.Contains(payload, "guestsecret") {
+			t.Errorf("%s exposes guest manage link", name)
+		}
+	}
+}

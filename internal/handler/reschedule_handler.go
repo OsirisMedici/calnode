@@ -85,6 +85,10 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 	newEnd := newStart.Add(time.Duration(durMins) * time.Minute)
 
 	if err := h.validateRescheduleTime(r.Context(), id, etID, hostID, newStart, newEnd); err != nil {
+		if errors.Is(err, errCalendarUnavailable) {
+			h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())
+			return
+		}
 		if errors.Is(err, errSlotUnavailable) {
 			h.writeError(w, http.StatusConflict, "this slot is no longer available")
 			return

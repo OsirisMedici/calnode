@@ -261,7 +261,6 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 
 	if calSvc.Any() {
 		h.SetCalendar(calSvc)
-		h.StartCalendarReconciler(ctx)
 	}
 
 	// Optional LLM layer (PRD §8.11) — off unless configured + enabled in Settings.
@@ -296,6 +295,8 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 	} else {
 		logger.Info("Zoom not configured — add credentials in Settings → Zoom")
 	}
+
+	h.StartCalendarReconciler(ctx)
 
 	// Optional Stripe payments — paid bookings. Off unless configured in Settings → Payments.
 	if dbStripe, dbStripeErr := handler.LoadStripeSettingsFromDB(db, encKey); dbStripeErr != nil {
@@ -403,6 +404,8 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("POST /v1/invites/{token}/claim", inviteRL(h.ClaimInvite))
 
 	// Users
+	mux.HandleFunc("POST /v1/raven/staff-bookings", h.RequireAuth(h.RavenStaffBooking))
+	mux.HandleFunc("POST /v1/raven/bookings", h.RequireAuth(h.RavenBookings))
 	mux.HandleFunc("POST /v1/raven/capacity", h.RequireAuth(h.RavenCapacity))
 	mux.HandleFunc("POST /v1/raven/receipt", h.RequireAuth(h.RavenCapacityReceipt))
 	mux.HandleFunc("POST /v1/raven/finalize", h.RequireAuth(h.RavenCapacityReceipt))

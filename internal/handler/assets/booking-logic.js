@@ -28,13 +28,19 @@
   // ymd — "YYYY-MM-DD" for a local Date (the calendar grid's own day cells).
   function ymd(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
 
+  // Convert the policy instants to day cells in the selected timezone.
+  function calendarBounds(now, tz, maxDays) {
+    function cell(ms) { return new Date(dateKeyFromISO(ms, tz) + 'T00:00:00'); }
+    return { today: cell(now), maxDate: cell(now + (maxDays || 365) * 86400000) };
+  }
+
   // groupSlotsByDay — { "YYYY-MM-DD": [slot,…] } in the selected tz. Slots are {start,…} (or pass
   // a `key` selector for shapes that differ). Optionally drops one slot (reschedule excludes the
   // current booking's own time).
   function groupSlotsByDay(slots, tz, excludeStart) {
     var by = {};
     (slots || []).forEach(function (s) {
-      if (excludeStart && s.start === excludeStart) return;
+      if (excludeStart && Date.parse(s.start) === Date.parse(excludeStart)) return;
       var k = dateKeyFromISO(s.start, tz);
       (by[k] = by[k] || []).push(s);
     });
@@ -140,6 +146,7 @@
 
   return {
     dateKeyFromISO: dateKeyFromISO,
+    calendarBounds: calendarBounds,
     ymd: ymd,
     groupSlotsByDay: groupSlotsByDay,
     mergeDaySlots: mergeDaySlots,

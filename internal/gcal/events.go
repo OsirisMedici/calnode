@@ -36,6 +36,7 @@ type calConferenceData struct {
 }
 
 type calEventReq struct {
+	ID             string             `json:"id,omitempty"`
 	Summary        string             `json:"summary"`
 	Description    string             `json:"description,omitempty"`
 	Location       string             `json:"location,omitempty"`
@@ -51,8 +52,11 @@ type calEntryPoint struct {
 }
 
 type calEventResp struct {
-	ID             string `json:"id"`
-	HangoutLink    string `json:"hangoutLink"`
+	Status         string           `json:"status"`
+	Start          calEventDateTime `json:"start"`
+	End            calEventDateTime `json:"end"`
+	ID             string           `json:"id"`
+	HangoutLink    string           `json:"hangoutLink"`
 	ConferenceData *struct {
 		EntryPoints []calEntryPoint `json:"entryPoints"`
 	} `json:"conferenceData"`
@@ -92,6 +96,7 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	}
 
 	reqBody := calEventReq{
+		ID:          p.EventKey(userID),
 		Summary:     p.Summary,
 		Description: p.Description,
 		Location:    p.Location,
@@ -100,9 +105,13 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 		Attendees:   attendees,
 	}
 	if p.AddMeet {
+		requestID := reqBody.ID
+		if requestID == "" {
+			requestID = uid.New()
+		}
 		reqBody.ConferenceData = &calConferenceData{
 			CreateRequest: &calCreateConferenceRequest{
-				RequestID:             uid.New(), // unique per request; Google dedupes conference creation on it
+				RequestID:             requestID,
 				ConferenceSolutionKey: calConferenceSolutionKey{Type: "hangoutsMeet"},
 			},
 		}
@@ -129,13 +138,38 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	}
 	defer resp.Body.Close()
 
+	recovering := resp.StatusCode == http.StatusConflict && reqBody.ID != ""
+	if recovering {
+		// A prior POST can succeed after its response is lost. Read back the
+		// exact resource instead of issuing a second attendee invitation.
+		existing, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			c.apiBase+"/calendars/"+url.PathEscape(calID)+"/events/"+reqBody.ID, nil)
+		if err != nil {
+			return "", "", "", err
+		}
+		resp, err = hc.Do(existing)
+		if err != nil {
+			return "", "", "", fmt.Errorf("gcal: read existing event: %w", err)
+		}
+		defer resp.Body.Close()
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", "", "", fmt.Errorf("gcal: create event status %d", resp.StatusCode)
+		return "", "", "", fmt.Errorf("gcal: create or recover event status %d", resp.StatusCode)
 	}
 
 	var evResp calEventResp
 	if err := json.NewDecoder(resp.Body).Decode(&evResp); err != nil {
 		return "", "", "", fmt.Errorf("gcal: create event decode: %w", err)
+	}
+	if evResp.ID == "" || evResp.Status == "cancelled" || (reqBody.ID != "" && evResp.ID != reqBody.ID) {
+		return "", "", "", fmt.Errorf("gcal: missing or mismatched calendar event")
+	}
+	if recovering {
+		start, startErr := time.Parse(time.RFC3339, evResp.Start.DateTime)
+		end, endErr := time.Parse(time.RFC3339, evResp.End.DateTime)
+		if startErr != nil || endErr != nil || !start.Equal(p.Start) || !end.Equal(p.End) {
+			return "", "", "", fmt.Errorf("gcal: existing event has different times")
+		}
 	}
 	return evResp.ID, evResp.meetLink(), calID, nil
 }

@@ -251,7 +251,11 @@
         this.wrap.innerHTML = '';
         // Same bootstrapping limitation as the "Loading…" text above — if /public itself
         // failed, there's no string table to translate this with.
-        this.wrap.appendChild(el('div', { class: 'loading', text: 'Could not load this booking page.' }));
+        var retry = el('button', { type: 'button', class: 'back-btn', text: 'Retry' });
+        retry.addEventListener('click', this.load.bind(this));
+        this.wrap.appendChild(el('div', { class: 'loading', role: 'alert' }, [
+          el('p', { text: 'Could not load this booking page.' }), retry,
+        ]));
       }
     }
 
@@ -260,7 +264,9 @@
       var today = new Date(); today.setHours(0, 0, 0, 0);
       var from = first < today ? today : first;
       try {
-        var r = await api('/v1/event-types/' + encodeURIComponent(this.slug) + '/slots?from=' + ymd(from) + '&to=' + ymd(last) + '&tz=' + encodeURIComponent(TZ));
+        var r = await api('/v1/event-types/' + encodeURIComponent(this.slug) + '/slots?from=' + ymd(from) + '&to=' + ymd(last) + '&dates=visitor&tz=' + encodeURIComponent(TZ));
+        if (first !== this.state.month) return;
+        this.state.monthError = false;
         // `taken` is present only when the event type opts into showing booked times.
         // Tag on the way in so the renderer needs no second lookup, and so a taken entry
         // can never be mistaken for a bookable one further down.
@@ -290,7 +296,12 @@
           var m = r.hosts[id] || {}, av = m.avatar_url || '';
           hm[id] = { name: m.name || '', avatar_url: av && av.charAt(0) === '/' ? BASE + av : av };
         });
-      } catch (e) { this.state.slotsByDay = {}; this.state.noticeDates = []; }
+      } catch (e) {
+        if (first !== this.state.month) return;
+        this.state.monthError = true;
+        this.state.slotsByDay = {};
+        this.state.noticeDates = [];
+      }
     }
 
     infoPane() {
@@ -438,7 +449,7 @@
           this.asstMessages.push({ role: 'assistant', content: botEl.textContent });
           if (booking) botEl.className = 'asst-msg ok';
         }
-        if (booking) this.dispatchEvent(new CustomEvent('calnode:booked', { bubbles: true, composed: true, detail: booking }));
+        if (booking) this.notifyBooked(booking);
       } catch (e) {
         if (typing.parentNode) typing.remove();
         this.asstAdd(t(this.i18n, 'assistant_error'), 'note');
@@ -481,12 +492,21 @@
       prev.disabled = !(startOfMonth(first) > startOfMonth(new Date()));
       prev.addEventListener('click', function () { self.nav(-1); });
       var next = el('button', { 'aria-label': t(this.i18n, 'next_month_aria'), html: SVG_NEXT });
+      var limit = new Date(Date.now() + (this.info.max_future_days || 365) * 86400000);
+      next.disabled = startOfMonth(first) >= startOfMonth(limit);
       next.addEventListener('click', function () { self.nav(1); });
       var nav = el('div', { class: 'cal-nav' }, [
         el('span', { class: 'month-label', text: first.toLocaleDateString(this.locale, { month: 'long', year: 'numeric' }) }),
         prev, next,
       ]);
-      return el('section', { class: 'cal-col' }, [nav, grid, el('p', { class: 'tz-label', text: t(this.i18n, 'times_shown_in') + TZ })]);
+      var pane = el('section', { class: 'cal-col' }, [nav, grid, el('p', { class: 'tz-label', text: t(this.i18n, 'times_shown_in') + TZ })]);
+      if (st.monthError) {
+        var retry = el('button', { type: 'button', class: 'back-btn', text: t(this.i18n, 'retry') });
+        retry.addEventListener('click', function () { retry.disabled = true; self.nav(0); });
+        pane.appendChild(el('p', { class: 'form-error', role: 'alert', text: t(this.i18n, 'could_not_load_times') }));
+        pane.appendChild(retry);
+      }
+      return pane;
     }
 
     // noticeHint — the minimum-notice explanation, or '' when the event type sets none.
@@ -601,6 +621,17 @@
       }).format(new Date(dayKeyStr + 'T00:00:00'));
     }
 
+    // Only the completion signal belongs on the host document. The full
+    // API response can contain join URLs and personal information.
+    notifyBooked(booking) {
+      if (!booking.id || this.lastBooking === booking.id) return;
+      this.lastBooking = booking.id;
+      this.dispatchEvent(new CustomEvent('calnode:booked', {
+        bubbles: true, composed: true,
+        detail: { id: booking.id, status: booking.status, event_type_slug: this.slug },
+      }));
+    }
+
     formView(slot) {
       var self = this;
       var back = el('button', { class: 'back-btn', html: SVG_BACK + ' ' + t(this.i18n, 'back') });
@@ -646,10 +677,13 @@
       var errBox = el('p', { class: 'form-error' });
       var cta = el('button', { class: 'btn-primary', type: 'submit', text: t(this.i18n, 'confirm_booking') });
       form.appendChild(errBox); form.appendChild(cta);
+      var attempt;
       form.addEventListener('submit', function (e) {
         e.preventDefault();
+        if (cta.disabled || !form.reportValidity()) return;
         errBox.textContent = '';
-        cta.disabled = true; cta.textContent = t(self.i18n, 'confirming');
+        self.card.inert = true;
+        cta.disabled = true; back.disabled = true; cta.textContent = t(self.i18n, 'confirming');
         var answers = [];
         qInputs.forEach(function (x) {
           // Checkboxes always send an explicit yes/no, matching book.html — this used to
@@ -661,15 +695,20 @@
             answers.push({ question_id: x.q.id, value: x.inp.value });
           }
         });
+        var body = JSON.stringify({ event_type_slug: self.slug, start_at: slot.start, name: name.value.trim(), email: email.value.trim().toLowerCase(), phone: phone.value.trim(), timezone: TZ, language: self.locale, hp_extra: hp.value, answers: answers });
+        if (!attempt || attempt.body !== body) {
+          attempt = { body: body, key: 'widget-' + crypto.getRandomValues(new Uint32Array(4)).join('-') };
+        }
         fetch(BASE + '/v1/bookings', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ event_type_slug: self.slug, start_at: slot.start, name: name.value.trim(), email: email.value.trim().toLowerCase(), phone: phone.value.trim(), timezone: TZ, language: self.locale, hp_extra: hp.value, answers: answers }),
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': attempt.key },
+          body: body,
         }).then(function (r) {
           return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
         }).then(function (res) {
           // 409 = the slot went while the form was open. Substitute our own translated
           // copy, matching book.html/manage.html — this is the most common booking
           // failure, and it used to surface the API's raw English message here.
+          if (res.status === 409 && res.data && res.data.code === 'booking_pending') throw new Error(t(self.i18n, 'booking_pending'));
           if (res.status === 409) throw new Error(t(self.i18n, 'slot_taken_error'));
           // Other failures: the API's message is translated server-side from the
           // "language" field sent above (booker-reachable errors only — malformed-request
@@ -678,10 +717,14 @@
           // Paid event types: the server returns a Stripe Checkout URL. Send the visitor
           // there (top window, so it isn't trapped in the host page's frame).
           if (res.data && res.data.checkout_url) { (window.top || window).location.href = res.data.checkout_url; return; }
+          if (!res.data || !res.data.id) throw new Error(t(self.i18n, 'booking_pending'));
           self.state.view = 'confirm'; self.render();
-          self.dispatchEvent(new CustomEvent('calnode:booked', { bubbles: true, composed: true, detail: res.data }));
+          self.notifyBooked(res.data);
         }).catch(function (err) {
-          errBox.textContent = err.message || t(self.i18n, 'booking_failed_error');
+          self.card.inert = false;
+          back.disabled = false;
+          errBox.textContent = err instanceof TypeError || err instanceof SyntaxError ?
+            t(self.i18n, 'booking_pending') : err.message || t(self.i18n, 'booking_failed_error');
           cta.disabled = false; cta.textContent = t(self.i18n, 'confirm_booking');
         });
       });
@@ -693,8 +736,7 @@
         el('div', { class: 'confirm-icon', html: SVG_CHECK }),
         el('div', { class: 'confirm-view' }, [
           el('h3', { text: t(this.i18n, 'booking_confirmed') }),
-          el('p', { class: 'when', text: shortDay(slot.start, this.locale) + ' · ' + timeLabel(slot.start, this.locale) }),
-          el('p', { class: 'sub', text: t(this.i18n, 'confirmation_email_sent') }),
+          el('p', { class: 'when', text: shortDay(slot.start, this.locale) + ' · ' + timeLabel(slot.start, this.locale) + ' · ' + TZ }),
         ]),
       ]);
     }
@@ -703,7 +745,8 @@
       this.state.month = addMonths(this.state.month, delta);
       this.state.day = null; this.state.view = 'pick';
       var self = this;
-      this.loadMonth().then(function () { self.render(); });
+      var selectedMonth = this.state.month;
+      this.loadMonth().then(function () { if (self.state.month === selectedMonth) self.render(); });
     }
 
     // applyStep toggles which panes show when narrow (step-flow). Wide = all visible.

@@ -290,6 +290,7 @@ func (w *Worker) processJob(ctx context.Context, typ, payload string) error {
 func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	var p struct {
 		BookingID string `json:"booking_id"`
+		StartAt   string `json:"start_at"`
 	}
 	if err := json.Unmarshal([]byte(payload), &p); err != nil {
 		return fmt.Errorf("worker: reminder: parse payload: %w", err)
@@ -322,6 +323,11 @@ func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	}
 	if status != "confirmed" {
 		return nil // cancelled or otherwise; skip silently
+	}
+	// A worker might already have claimed the job when the guest moved.
+	// Older queued payloads do not include a start time.
+	if p.StartAt != "" && p.StartAt != startAt {
+		return nil
 	}
 	if notifyReminder == 0 {
 		return nil // host has disabled reminder emails

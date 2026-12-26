@@ -456,6 +456,9 @@ func (h *Handler) mcpRescheduleBooking(ctx context.Context, _ *mcp.CallToolReque
 	}
 	newEnd := newStart.Add(time.Duration(durMins) * time.Minute)
 	if err := h.validateRescheduleTime(ctx, b.ID, b.EventTypeID, b.HostID, newStart, newEnd); err != nil {
+		if errors.Is(err, errCalendarUnavailable) {
+			return nil, bookingJSON{}, errCalendarUnavailable
+		}
 		if errors.Is(err, errSlotUnavailable) {
 			return nil, bookingJSON{}, fmt.Errorf("that time slot is no longer available")
 		}

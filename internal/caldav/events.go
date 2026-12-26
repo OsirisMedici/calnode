@@ -22,13 +22,30 @@ func (c *Client) CreateEvent(ctx context.Context, userID string, p calendar.Crea
 	if err != nil || !ok {
 		return "", "", "", err
 	}
-	id := uid.New()
+	id := p.EventKey(userID)
+	if id == "" {
+		id = uid.New()
+	}
 	resourceURL := joinURL(cn.calURL, id+".ics")
 	ics := buildICS(id, p.Start, p.End, p.Summary, p.Description, p.Location, p.OrganizerName, p.OrganizerEmail, 0)
 
 	status, _, err := c.putICS(ctx, resourceURL, cn.username, cn.password, ics, "*", "")
 	if err != nil {
 		return "", "", "", err
+	}
+	if p.BookingID != "" && status == http.StatusPreconditionFailed {
+		// The create-only PUT may have succeeded before a timeout. Never
+		// overwrite an existing resource or adopt an unrelated event.
+		body, _, code, err := c.getICS(ctx, resourceURL, cn.username, cn.password)
+		if err != nil {
+			return "", "", "", err
+		}
+		events := parseVEvents(body)
+		if code != http.StatusOK || len(events) != 1 || events[0].uid != id+"@calnode" || events[0].cancelled ||
+			!events[0].start.Equal(p.Start) || !events[0].end.Equal(p.End) {
+			return "", "", "", fmt.Errorf("caldav: existing resource does not match booking")
+		}
+		return resourceURL, "", cn.calURL, nil
 	}
 	if status != http.StatusCreated && status != http.StatusNoContent && status != http.StatusOK {
 		return "", "", "", fmt.Errorf("caldav: create event returned status %d", status)

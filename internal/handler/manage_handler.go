@@ -8,6 +8,8 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/calnode/calnode/internal/booking"
@@ -45,6 +47,7 @@ type managePageData struct {
 	MinNoticeLabel  string
 	DurationLabel   string
 	LocationLabel   string
+	JoinURL         string
 	PriceLabel      string // empty on manage → the eventMeta partial omits the price row
 	MaxFutureDays   int
 	DurationMinutes int
@@ -80,8 +83,37 @@ type managePageData struct {
 	I18NJSON template.JS
 }
 
+// Only the first-party page requests a receipt. The custom header is not
+// allowed by the booking API's cross-origin preflight, nor exposed by CORS.
+func wantsGuestReceipt(r *http.Request) bool {
+	return r.Header.Get("Sec-Fetch-Site") == "same-origin" && r.Header.Get("X-Calnode-Manage") == "1"
+}
+
+// Check the settings again on submit and fail closed on a read error.
+// Receipt headers are readable by any script on the booking page.
+func (h *Handler) guestReceiptAllowed(ctx context.Context) bool {
+	var allowed bool
+	err := h.db.QueryRowContext(ctx, `SELECT COALESCE(head_html, '') = ''
+		AND COALESCE(gtm_container_id, '') = '' AND COALESCE(ga4_measurement_id, '') = ''
+		FROM server_settings WHERE id = 1`).Scan(&allowed)
+	return err == nil && allowed
+}
+
+func setGuestReceipt(w http.ResponseWriter, token string) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Calnode-Manage", "/manage/"+token)
+}
+
+// The page URL contains a bearer token, even on an expired link.
+func secureManageResponse(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+}
+
 // ManagePage renders the attendee manage page for a booking (reschedule / cancel).
 func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
+	secureManageResponse(w)
 	token := r.PathValue("token")
 
 	b, err := h.bookingSvc.ValidateManageToken(r.Context(), token)
@@ -162,6 +194,25 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 		OrganizerTZ:      orgTZ,
 		Status:           b.Status,
 	}
+	// Only the booking's saved attendee URL belongs on the private receipt.
+	// The event template can change after the booking or while a link is pending.
+	if b.Status == "confirmed" && (b.PaymentStatus == "none" || b.PaymentStatus == "paid") {
+		link := strings.TrimSpace(b.LocationValue)
+		if u, err := url.Parse(link); err == nil && u.User == nil && len(u.Path) > 1 {
+			switch locType {
+			case "google_meet", "teams":
+				if validMeetingLink(locType, link) {
+					data.JoinURL = link
+				}
+			case "zoom":
+				// A Zoom start URL grants host privileges. Only accept join paths.
+				if validVideoURL(locType, link) && !u.Query().Has("zak") &&
+					(strings.HasPrefix(u.Path, "/j/") || strings.HasPrefix(u.Path, "/my/") || strings.HasPrefix(u.Path, "/w/")) {
+					data.JoinURL = link
+				}
+			}
+		}
+	}
 	h.renderManage(w, r, data, loc)
 }
 
@@ -169,13 +220,12 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 // template. loc is the request's already-resolved locale — the caller resolves it (a DB
 // read for the operator's fallback setting), so this doesn't redundantly re-resolve it.
 func (h *Handler) renderManage(w http.ResponseWriter, r *http.Request, data managePageData, loc *i18n.Locale) {
-	track := h.loadTrackingSettings(r.Context())
-	dlFields, _ := json.Marshal(track.DataLayerFields)
-	data.HeadHTML = template.HTML(track.HeadHTML) // #nosec G203 -- admin-only "code injection" feature (Settings -> Tracking); intentionally raw, documented, gated by requireAdmin on the settings endpoint
-	data.DataLayerEnabled = track.DataLayerEnabled
-	data.DataLayerFields = template.JS(dlFields) // #nosec G203 -- json.Marshal output, which escapes <,>,& by default; safe for embedding in a <script> block
-	data.GTMContainerID = track.GTMContainerID
-	data.GA4MeasurementID = track.GA4MeasurementID
+	// Never inject third-party scripts or analytics on the private page.
+	track := trackingSettings{}
+	if data.TokenInvalid {
+		// Keep the configured public error-page CSP but never inject its tags.
+		track = h.loadTrackingSettings(r.Context())
+	}
 	brand := h.loadBranding(r.Context())
 	data.BusinessName = brand.BusinessName
 	data.LogoURL = brand.LogoURL
@@ -207,6 +257,7 @@ func (h *Handler) renderManage(w http.ResponseWriter, r *http.Request, data mana
 // RescheduleByToken moves a booking to a new time authenticated by a manage token.
 // POST /manage/{token}/reschedule  body: {"start_at":"<RFC3339>"}
 func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
+	secureManageResponse(w)
 	token := r.PathValue("token")
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 
@@ -248,6 +299,10 @@ func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
 	newEnd := newStart.Add(time.Duration(durMins) * time.Minute)
 
 	if err := h.validateRescheduleTime(r.Context(), b.ID, b.EventTypeID, b.HostID, newStart, newEnd); err != nil {
+		if errors.Is(err, errCalendarUnavailable) {
+			h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())
+			return
+		}
 		if errors.Is(err, errSlotUnavailable) {
 			h.writeError(w, http.StatusConflict, "that time slot is no longer available")
 			return
@@ -276,17 +331,37 @@ func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Rotate once before responding, so an attendee who cannot receive
+	// email can still manage the new time from the success screen.
+	tokenCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	next, err := h.bookingSvc.RotateManageToken(tokenCtx, b.ID)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "reschedule: rotate manage token", "error", err, "booking_id", b.ID)
+	} else if wantsGuestReceipt(r) {
+		setGuestReceipt(w, next)
+	}
 	h.writeJSON(w, http.StatusOK, toBookingJSON(updated))
 
-	go h.rescheduleSideEffects(*updated, b.EventTypeID, previousStart, previousEnd) // #nosec G118 -- deliberately its own context.Background(); see rescheduleSideEffects' doc comment
+	go h.rescheduleWithReceipt(*updated, b.EventTypeID, previousStart, previousEnd, next) // #nosec G118 -- deliberately its own context.Background(); see rescheduleSideEffects' doc comment
 }
 
 // rescheduleSideEffects moves the calendar event(s) to the new time, rotates the
 // manage token, emails attendee + host, fires the booking.rescheduled webhook, and
-// reschedules reminders. Intended to run in its own goroutine; every failure is
-// logged, never fatal. Shared by the manage-link RescheduleByToken handler and the
-// MCP reschedule_booking tool.
+// leaves reminder scheduling to the booking transaction. Intended to run in its own goroutine; every failure is
+// logged, never fatal. Called by the admin and MCP reschedule paths. The
+// public manage page has already rotated its token when it invokes the worker.
 func (h *Handler) rescheduleSideEffects(bCopy booking.Booking, capturedEtID string, previousStart, previousEnd time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token, err := h.bookingSvc.RotateManageToken(ctx, bCopy.ID)
+	if err != nil {
+		h.logger.Error("reschedule: rotate manage token", "error", err, "booking_id", bCopy.ID)
+	}
+	h.rescheduleWithReceipt(bCopy, capturedEtID, previousStart, previousEnd, token)
+}
+
+func (h *Handler) rescheduleWithReceipt(bCopy booking.Booking, capturedEtID string, previousStart, previousEnd time.Time, token string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -310,9 +385,8 @@ func (h *Handler) rescheduleSideEffects(bCopy booking.Booking, capturedEtID stri
 	// Update the Zoom meeting time too (the join URL is unchanged).
 	h.rescheduleZoomMeeting(ctx, &bCopy)
 
-	// Rotate the token so the original confirmation-email link is invalidated.
-	if tok, err := h.bookingSvc.RotateManageToken(ctx, bCopy.ID); err == nil {
-		d.ManageURL = h.publicURL() + "/manage/" + tok
+	if token != "" {
+		d.ManageURL = h.publicURL() + "/manage/" + token
 	}
 	h.applyInviteDelivery(ctx, &d, bCopy.InviteDelivery, bCopy.HostID)
 	d.ICSSequence = int(bCopy.UpdatedAt.Unix())
@@ -357,14 +431,12 @@ func (h *Handler) rescheduleSideEffects(bCopy booking.Booking, capturedEtID stri
 		}
 	}
 
-	if err := h.replaceReminderJobs(ctx, bCopy.ID, capturedEtID, bCopy.StartAt); err != nil {
-		h.logger.Error("reschedule: replace reminder jobs", "error", err, "booking_id", bCopy.ID)
-	}
 }
 
 // CancelByToken cancels a booking authenticated by a manage token.
 // POST /manage/{token}/cancel  body: {"reason":"<optional>"}
 func (h *Handler) CancelByToken(w http.ResponseWriter, r *http.Request) {
+	secureManageResponse(w)
 	token := r.PathValue("token")
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 

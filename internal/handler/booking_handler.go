@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -22,7 +21,6 @@ import (
 	"github.com/calnode/calnode/internal/i18n"
 	"github.com/calnode/calnode/internal/mailer"
 	"github.com/calnode/calnode/internal/slots"
-	"github.com/calnode/calnode/internal/uid"
 	"github.com/calnode/calnode/internal/webhook"
 	"github.com/calnode/calnode/internal/zoom"
 )
@@ -379,9 +377,14 @@ func (h *Handler) validateRescheduleTime(ctx context.Context, bookingID, eventTy
 	var et bookableEventType
 	et.ID = eventTypeID
 	if err := h.db.QueryRowContext(ctx,
-		`SELECT min_notice_minutes, max_future_days FROM event_types WHERE id = ?`, eventTypeID).
-		Scan(&et.MinNoticeMinutes, &et.MaxFutureDays); err != nil {
+		`SELECT min_notice_minutes, max_future_days, buffer_before_minutes, buffer_after_minutes, duration_minutes
+		 FROM event_types WHERE id = ?`, eventTypeID).
+		Scan(&et.MinNoticeMinutes, &et.MaxFutureDays, &et.BufferBeforeMinutes, &et.BufferAfterMinutes, &et.DurationMinutes); err != nil {
 		return fmt.Errorf("load event type constraints: %w", err)
+	}
+
+	if !validTimingPolicy(&et.MaxFutureDays, &et.MinNoticeMinutes, &et.BufferBeforeMinutes, &et.BufferAfterMinutes, &et.DurationMinutes) || et.DurationMinutes == 0 {
+		return errSlotUnavailable
 	}
 
 	hostRows, err := h.db.QueryContext(ctx, `SELECT user_id FROM booking_hosts WHERE booking_id = ?`, bookingID)
@@ -407,7 +410,14 @@ func (h *Handler) validateRescheduleTime(ctx context.Context, bookingID, eventTy
 	// routingMode "fixed" (i.e. not "round_robin") makes validateBookingTime require EVERY
 	// one of hostIDs to be available — there's no pool to pick from on a reschedule, every
 	// assigned host keeps their seat.
-	return h.validateBookingTime(ctx, &et, "fixed", hostIDs, nil, newStart, newEnd)
+	et.RoutingMode = "fixed"
+	if err := h.validateBookingTime(ctx, &et, et.RoutingMode, hostIDs, nil, newStart, newEnd); err != nil {
+		return err
+	}
+	// The picker may have been open while a connected calendar changed.
+	// A move keeps all its seats, including the original rotation pick.
+	_, _, err = h.calendarFreeHosts(ctx, &et, hostIDs, nil, nil, newStart.UTC(), newEnd.UTC())
+	return err
 }
 
 // filterAvailableHosts narrows a candidate pool to the hosts actually free
@@ -537,6 +547,16 @@ func (h *Handler) loadBookableEventType(ctx context.Context, slug string) (*book
 	if err != nil || isActive == 0 || isPublic == 0 {
 		return nil, errEventTypeNotFound
 	}
+	// Older rows predate the timing checks in the event editor. Do not
+	// offer them if converting the interval or notice would overflow.
+	if !validTimingPolicy(&et.MaxFutureDays, &et.BufferBeforeMinutes, &et.BufferAfterMinutes, &et.MinNoticeMinutes, &et.DurationMinutes, &et.SlotIntervalMinutes) || et.DurationMinutes == 0 || et.SlotIntervalMinutes == 0 {
+		return nil, errEventTypeNotFound
+	}
+	// Legacy priority events choose the first available host. Use the same
+	// strategy and atomic assignment path as modern priority rotations.
+	if et.RoutingMode == "priority" {
+		et.RoutingMode, et.RRStrategy = "round_robin", "priority"
+	}
 	et.ShowTakenSlots = showTaken != 0
 	return &et, nil
 }
@@ -593,6 +613,7 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 	if candidates, err = h.filterAvailableHosts(ctx, et, candidates, startAt.UTC(), endAt); err != nil {
 		return nil, err
 	}
+	optional = h.availableOptionalHosts(ctx, et.ID, optional, startAt.UTC(), endAt)
 	candidates, optional, err = h.calendarFreeHosts(ctx, et, candidates, required, optional, startAt.UTC(), endAt)
 	if err != nil {
 		if !errors.Is(err, errSlotUnavailable) {
@@ -740,6 +761,21 @@ func (h *Handler) noConnectedDestination(ctx context.Context, hostID string) boo
 // Phase 1: host is always event_type.user_id. Team routing (round_robin,
 // collective with multiple hosts) will be added when team CRUD lands.
 func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
+	h.createBooking(w, r, "")
+}
+
+// RavenStaffBooking records a host-entered appointment. Staff never answer
+// guest questions or grant consent on behalf of the attendee.
+func (h *Handler) RavenStaffBooking(w http.ResponseWriter, r *http.Request) {
+	user, ok := userFromContext(r.Context())
+	if !ok || user.ravenOnly || extractAPIKey(r) == "" {
+		h.writeError(w, 403, "host API key required")
+		return
+	}
+	h.createBooking(w, r, user.ID)
+}
+
+func (h *Handler) createBooking(w http.ResponseWriter, r *http.Request, staffHost string) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 
 	rawBody, err := io.ReadAll(r.Body)
@@ -787,8 +823,8 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 	// timed-out request — may resend a booking POST with the same key. We reserve
 	// the key now; the original response is replayed on a repeat, and the key is
 	// released on any failure path (via the deferred cleanup below) so a retry
-	// after an error can still proceed. The public booking page does not send a
-	// key, so this path is inert for normal bookings.
+	// after an error can still proceed. The public page and embed both keep a
+	// key in memory for retries of the same form submission.
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	idemDone := false
 	if idemKey != "" {
@@ -805,7 +841,7 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		}
 		if replay {
 			if rec.StatusCode == 0 {
-				h.writeError(w, http.StatusConflict, "a request with this Idempotency-Key is still being processed")
+				h.writeJSON(w, http.StatusConflict, map[string]string{"code": "booking_pending", "error": "a request with this Idempotency-Key is still being processed"})
 				return
 			}
 			if rec.RequestHash != reqHash {
@@ -883,10 +919,17 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Validate intake question answers.
-	answers, err := h.validateAnswers(w, r, et.ID, loc, req.Answers)
-	if err != nil {
-		return // validateAnswers already wrote the error response
+	var answers []booking.Answer
+	if staffHost != "" {
+		if et.UserID != staffHost || et.RoutingMode != "fixed" || et.PriceCents != 0 || len(req.Answers) > 0 {
+			h.writeError(w, 403, "review the staff event binding")
+			return
+		}
+	} else {
+		answers, err = h.validateAnswers(w, r, et.ID, loc, req.Answers)
+		if err != nil {
+			return
+		}
 	}
 
 	endAt := startAt.UTC().Add(time.Duration(et.DurationMinutes) * time.Minute)
@@ -928,6 +971,7 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	optional = h.availableOptionalHosts(r.Context(), et.ID, optional, startAt.UTC(), endAt)
 	candidates, optional, err = h.calendarFreeHosts(r.Context(), et, candidates, required, optional, startAt.UTC(), endAt)
 	if err != nil {
 		switch {
@@ -943,6 +987,7 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := h.bookingSvc.Create(r.Context(), booking.CreateParams{
+		GuestPage:     staffHost == "" && extractAPIKey(r) == "",
 		EventTypeID:   et.ID,
 		HostIDs:       candidates,
 		RoutingMode:   et.RoutingMode,
@@ -1015,7 +1060,9 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 			"checkout_url":     checkoutURL,
 		})
 		if idemKey != "" {
-			if err := h.finishIdempotencyKey(r.Context(), idemKey, http.StatusOK, respBody, b.ID); err != nil {
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			if err := h.finishIdempotencyKey(saveCtx, idemKey, http.StatusOK, respBody, b.ID); err != nil {
 				h.logger.ErrorContext(r.Context(), "create booking: store idempotency response", "error", err)
 			}
 			idemDone = true
@@ -1041,10 +1088,22 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		// booking is already committed; a failure storing the key must not change
 		// the outcome, so we mark it done either way (a stale pending row, if the
 		// UPDATE failed, is purged by the worker's TTL sweep).
-		if err := h.finishIdempotencyKey(r.Context(), idemKey, http.StatusCreated, respBody, b.ID); err != nil {
+		// A client disconnect after commit is exactly when replay is needed.
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		if err := h.finishIdempotencyKey(saveCtx, idemKey, http.StatusCreated, respBody, b.ID); err != nil {
 			h.logger.ErrorContext(r.Context(), "create booking: store idempotency response", "error", err)
 		}
 		idemDone = true
+	}
+	// Keep the receipt out of the replayable body, cross-origin embeds, and
+	// pages running third-party scripts. Email gets a separate token.
+	if wantsGuestReceipt(r) && extractAPIKey(r) == "" && h.guestReceiptAllowed(r.Context()) {
+		if token, err := h.bookingSvc.IssueManageToken(r.Context(), b.ID); err == nil {
+			setGuestReceipt(w, token)
+		} else {
+			h.logger.ErrorContext(r.Context(), "create booking: guest receipt", "error", err, "booking_id", b.ID)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -1117,8 +1176,8 @@ func (h *Handler) mintMeetingLink(ctx context.Context, b *booking.Booking, in bo
 		meetURL = b.LocationValue
 	}
 	if gc != nil && onlineMeetingLocation(in.LocationType) {
-		if _, primaryProvider, perr := gc.Connected(ctx, primaryHost(hosts).UserID); perr == nil {
-			autoGenMeet = providerMintsPlatform(in.LocationType, primaryProvider)
+		if capable, perr := gc.CanAutoGenerate(ctx, primaryHost(hosts).UserID, in.LocationType); perr == nil {
+			autoGenMeet = capable
 		} else {
 			h.logger.Error("booking confirmation: primary host provider lookup", "error", perr, "booking_id", b.ID)
 		}
@@ -1135,28 +1194,16 @@ func (h *Handler) mintMeetingLink(ctx context.Context, b *booking.Booking, in bo
 	if in.LocationType == "zoom" {
 		meetURL = b.LocationValue
 		if zc := h.getZoom(); zc != nil {
-			primaryHostID := primaryHost(hosts).UserID
-			if connected, cerr := zc.Connected(ctx, primaryHostID); cerr != nil {
-				h.logger.Error("zoom: connection lookup", "error", cerr, "booking_id", b.ID)
-			} else if connected {
-				join, mid, zerr := zc.CreateMeeting(ctx, primaryHostID, zoom.MeetingParams{
-					Topic:           in.EventTypeName + " with " + in.OrganizerName,
-					Start:           b.StartAt,
-					DurationMinutes: int(b.EndAt.Sub(b.StartAt).Minutes()),
-					Timezone:        in.OrganizerTimezone,
-				})
-				if zerr != nil {
-					h.logger.Error("zoom: create meeting", "error", zerr, "booking_id", b.ID)
-				} else {
-					meetURL = join
-					b.LocationValue = join
-					bData.LocationValue = join
-					if _, err := h.db.ExecContext(ctx,
-						`UPDATE bookings SET location_value = ?, zoom_meeting_id = ? WHERE id = ?`,
-						join, mid, b.ID); err != nil {
-						h.logger.Error("zoom: save meeting", "error", err, "booking_id", b.ID)
-					}
-				}
+			join := h.bookingZoomLink(ctx, zc, b.ID, primaryHost(hosts).UserID, zoom.MeetingParams{
+				Topic:           in.EventTypeName + " with " + in.OrganizerName,
+				Start:           b.StartAt,
+				DurationMinutes: int(b.EndAt.Sub(b.StartAt).Minutes()),
+				Timezone:        in.OrganizerTimezone,
+			})
+			if join != "" {
+				meetURL = join
+				b.LocationValue = join
+				bData.LocationValue = join
 			}
 		}
 	}
@@ -1246,6 +1293,7 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 			// The attendee is added as a calendar invitee below, so this text reaches
 			// them via the provider's own native invite (Google/Outlook/CalDAV) —
 			// follows their locale like the confirmation email, not English/host-fixed.
+			BookingID:      b.ID,
 			Summary:        bData.Tf("calendar_event_summary", in.EventTypeName, in.OrganizerName),
 			Description:    bData.Tf("calendar_event_booking_id", b.ID),
 			Location:       location,
@@ -1266,11 +1314,7 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 		// Record WHICH calendar too. Reschedule and cancel use it instead of
 		// re-resolving the host's destination, so changing that later cannot orphan
 		// this event (see migration 00055).
-		if _, err := h.db.ExecContext(ctx,
-			`UPDATE booking_hosts SET external_event_id = ?, external_calendar_id = ?,
-			 external_provider = ?
-			 WHERE booking_id = ? AND user_id = ?`,
-			eventID, calID, provider, b.ID, host.UserID); err != nil {
+		if err := h.saveHostEvent(ctx, b.ID, host.UserID, eventID, calID, provider, b.StartAt, b.EndAt); err != nil {
 			h.logger.Error("save host gcal event id", "error", err, "booking_id", b.ID)
 		}
 		if host.IsPrimary {
@@ -1278,6 +1322,11 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 				`UPDATE bookings SET external_event_id = ? WHERE id = ?`, eventID, b.ID); err != nil {
 				h.logger.Error("save gcal event id", "error", err, "booking_id", b.ID)
 			}
+		}
+		// An account's automatic calendar defaults must not override a manual
+		// location or a Zoom or LiveKit link with a different meeting.
+		if !autoGenMeet || !host.IsPrimary || !providerMintsPlatform(in.LocationType, provider) || !validMeetingLink(in.LocationType, link) {
+			return ""
 		}
 		return link
 	}
@@ -1331,7 +1380,7 @@ func (h *Handler) notifyHosts(ctx context.Context, b *booking.Booking, bData mai
 			if livekitHostURL != "" {
 				hd.LocationValue = livekitHostURL // host email gets the controls-enabled link
 			}
-			if err := sendWithRetry(ctx, h.logger, b.ID, "host/"+host.UserID, func() error {
+			if err := h.sendWithRetry(ctx, b, "host/"+host.UserID, func() error {
 				return mailer.SendConfirmationToHost(ctx, h.mailer, hd)
 			}); err != nil {
 				confirmFailed = true
@@ -1345,7 +1394,22 @@ func (h *Handler) notifyHosts(ctx context.Context, b *booking.Booking, bData mai
 // SMTP stalls and 5xx blips are the common loss mode, and dispatch runs in the
 // background where waiting a few seconds costs nothing. Returns the final error;
 // the caller records it on the booking so a lost confirmation stays visible.
-func sendWithRetry(ctx context.Context, logger *slog.Logger, bookingID, who string, send func() error) error {
+func (h *Handler) sendWithRetry(ctx context.Context, b *booking.Booking, who string, deliver func() error) error {
+	logger, bookingID := h.logger, b.ID
+	// A slow provider or an SMTP retry can outlive the original slot.
+	send := func() error {
+		current, err := h.bookingSvc.Get(ctx, b.ID)
+		if errors.Is(err, booking.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.Status != "confirmed" || !current.StartAt.Equal(b.StartAt) || !current.EndAt.Equal(b.EndAt) || current.HostID != b.HostID {
+			return nil
+		}
+		return deliver()
+	}
 	if err := send(); err == nil {
 		return nil
 	} else {
@@ -1386,7 +1450,7 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 	defer cancel()
 	// Reminder jobs are durable and need nothing from the calendar phase; queue them
 	// before anything that can stall.
-	if err := h.enqueueBookingReminders(ctx, b.EventTypeID, b.ID, b.StartAt); err != nil {
+	if err := h.bookingSvc.ScheduleReminders(ctx, b.EventTypeID, b.ID, b.StartAt); err != nil {
 		h.logger.Error("enqueue reminders", "error", err, "booking_id", b.ID)
 	}
 	bData := mailer.BookingData{
@@ -1460,7 +1524,7 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 	h.applyInviteDelivery(mailCtx, &bData, b.InviteDelivery, b.HostID)
 	bData.ICSSequence = int(b.UpdatedAt.Unix())
 	if primaryPrefs.NotifyConfirmation {
-		if err := sendWithRetry(mailCtx, h.logger, b.ID, "attendee", func() error {
+		if err := h.sendWithRetry(mailCtx, b, "attendee", func() error {
 			return mailer.SendConfirmationToAttendee(mailCtx, h.mailer, bData)
 		}); err != nil {
 			confirmFailed = true
@@ -1927,43 +1991,6 @@ func (h *Handler) cancelSideEffects(b booking.Booking) {
 	}
 }
 
-// rescheduleZoomMeeting updates the booking's Zoom meeting time after a reschedule (the
-// join URL is unchanged). No-op when Zoom isn't configured or the booking minted no meeting.
-// The meeting lives under the primary host's account (b.HostID).
-func (h *Handler) rescheduleZoomMeeting(ctx context.Context, b *booking.Booking) {
-	zc := h.getZoom()
-	if zc == nil {
-		return
-	}
-	var meetingID string
-	if err := h.db.QueryRowContext(ctx,
-		`SELECT COALESCE(zoom_meeting_id,'') FROM bookings WHERE id = ?`, b.ID).Scan(&meetingID); err != nil || meetingID == "" {
-		return
-	}
-	dur := int(b.EndAt.Sub(b.StartAt).Minutes())
-	// timezone is cosmetic for Zoom (start_time is sent as unambiguous UTC); leave blank.
-	if err := zc.UpdateMeeting(ctx, b.HostID, meetingID, b.StartAt, dur, ""); err != nil {
-		h.logger.Error("zoom: update meeting on reschedule", "error", err, "booking_id", b.ID)
-	}
-}
-
-// cancelZoomMeeting deletes the booking's Zoom meeting (if it minted one). No-op when Zoom
-// isn't configured or no meeting was created.
-func (h *Handler) cancelZoomMeeting(ctx context.Context, b *booking.Booking) {
-	zc := h.getZoom()
-	if zc == nil {
-		return
-	}
-	var meetingID string
-	if err := h.db.QueryRowContext(ctx,
-		`SELECT COALESCE(zoom_meeting_id,'') FROM bookings WHERE id = ?`, b.ID).Scan(&meetingID); err != nil || meetingID == "" {
-		return
-	}
-	if err := zc.DeleteMeeting(ctx, b.HostID, meetingID); err != nil {
-		h.logger.Error("zoom: delete meeting on cancel", "error", err, "booking_id", b.ID)
-	}
-}
-
 // moveCalendarEvents moves every assigned host's calendar event to a new
 // start/end after a reschedule. Best-effort; a failure leaves that host's event
 // at the old time (logged). Group bookings move all hosts' events.
@@ -1985,26 +2012,15 @@ func (h *Handler) moveCalendarEvents(ctx context.Context, bookingID string, star
 			// The event is now at the wrong time — flag it so the reconciler re-applies
 			// the move on a later sweep (drift can't be inferred from booking state).
 			h.logger.Error("reschedule: move gcal event", "error", err, "booking_id", bookingID, "host", host.UserID)
-			h.setNeedsSync(ctx, bookingID, host.UserID, true)
+			if _, err := h.db.ExecContext(ctx,
+				`UPDATE booking_hosts SET needs_sync=1 WHERE booking_id=? AND user_id=? AND external_event_id=?`,
+				bookingID, host.UserID, host.ExternalEventID); err != nil {
+				h.logger.Error("set needs_sync", "error", err, "booking_id", bookingID, "host", host.UserID)
+			}
 			h.nudgeCalendarReconcile()
 		} else {
-			// Succeeded — clear any flag a previous failed move may have left.
-			h.setNeedsSync(ctx, bookingID, host.UserID, false)
+			h.acknowledgeCalendarMove(ctx, bookingID, host.UserID, host.ExternalEventID, start, end)
 		}
-	}
-}
-
-// setNeedsSync marks (or clears) a host's calendar event as out-of-sync with the
-// booking's time. Best-effort; a failure here just delays self-healing.
-func (h *Handler) setNeedsSync(ctx context.Context, bookingID, userID string, dirty bool) {
-	v := 0
-	if dirty {
-		v = 1
-	}
-	if _, err := h.db.ExecContext(ctx,
-		`UPDATE booking_hosts SET needs_sync = ? WHERE booking_id = ? AND user_id = ?`,
-		v, bookingID, userID); err != nil {
-		h.logger.Error("set needs_sync", "error", err, "booking_id", bookingID, "host", userID)
 	}
 }
 
@@ -2162,118 +2178,4 @@ func (h *Handler) loadHostPrefs(ctx context.Context, hostID string) (hostPrefs, 
 	p.NotifyReschedule, p.NotifyReminder = nr != 0, nrm != 0
 	p.NotifyHostBooking, p.NotifyHostCancel, p.NotifyHostReschedule = nhb != 0, nhc != 0, nhr != 0
 	return p, nil
-}
-
-// enqueueReminder inserts a reminder.send job scheduled hoursBefore hours before startAt.
-// If the computed run_at has already passed, the job fires on the next poll cycle.
-func (h *Handler) enqueueReminder(ctx context.Context, bookingID string, startAt time.Time, hoursBefore int) error {
-	runAt := startAt.UTC().Add(-time.Duration(hoursBefore) * time.Hour)
-	now := time.Now().UTC()
-	if runAt.Before(now) {
-		runAt = now
-	}
-
-	payload, err := json.Marshal(map[string]any{"booking_id": bookingID, "hours_before": hoursBefore})
-	if err != nil {
-		return fmt.Errorf("enqueue reminder: marshal payload: %w", err)
-	}
-
-	_, err = h.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO jobs (id, type, payload, run_at, status, attempts, max_attempts)
-		VALUES (?, 'reminder.send', ?, ?, 'pending', 0, 3)`,
-		uid.New(), string(payload), runAt.Format(time.RFC3339))
-	return err
-}
-
-// enqueueBookingReminders loads the event type's reminder list and enqueues one job per
-// entry. Falls back to a single 24-hour reminder when no explicit list is configured.
-func (h *Handler) enqueueBookingReminders(ctx context.Context, etID, bookingID string, startAt time.Time) error {
-	rows, err := h.db.QueryContext(ctx,
-		`SELECT hours_before FROM event_type_reminders WHERE event_type_id = ? ORDER BY hours_before DESC`, etID)
-	if err != nil {
-		return fmt.Errorf("enqueue booking reminders: %w", err)
-	}
-	defer rows.Close()
-
-	var hours []int
-	for rows.Next() {
-		var hb int
-		if err := rows.Scan(&hb); err != nil {
-			return fmt.Errorf("enqueue booking reminders: scan: %w", err)
-		}
-		hours = append(hours, hb)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	if len(hours) == 0 {
-		return h.enqueueReminder(ctx, bookingID, startAt, 24)
-	}
-	for _, hb := range hours {
-		if err := h.enqueueReminder(ctx, bookingID, startAt, hb); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// replaceReminderJobs atomically deletes all non-running reminder jobs for a
-// booking and inserts fresh ones based on the event type's configured reminder
-// list. Falls back to a single 24-hour reminder when no explicit list is set.
-func (h *Handler) replaceReminderJobs(ctx context.Context, bookingID, etID string, newStart time.Time) error {
-	// Load the hours list first (read-only, outside the write transaction).
-	rows, err := h.db.QueryContext(ctx,
-		`SELECT hours_before FROM event_type_reminders WHERE event_type_id = ? ORDER BY hours_before DESC`, etID)
-	if err != nil {
-		return fmt.Errorf("replace reminder jobs: load reminders: %w", err)
-	}
-	defer rows.Close()
-	var hours []int
-	for rows.Next() {
-		var hb int
-		if err := rows.Scan(&hb); err != nil {
-			return fmt.Errorf("replace reminder jobs: scan: %w", err)
-		}
-		hours = append(hours, hb)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(hours) == 0 {
-		hours = []int{24}
-	}
-
-	tx, err := h.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("replace reminder jobs: begin tx: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM jobs
-		WHERE type = 'reminder.send'
-		  AND json_extract(payload, '$.booking_id') = ?
-		  AND status != 'running'`, bookingID); err != nil {
-		return fmt.Errorf("replace reminder jobs: delete: %w", err)
-	}
-
-	now := time.Now().UTC()
-	for _, hb := range hours {
-		runAt := newStart.UTC().Add(-time.Duration(hb) * time.Hour)
-		if runAt.Before(now) {
-			runAt = now
-		}
-		payload, err := json.Marshal(map[string]any{"booking_id": bookingID, "hours_before": hb})
-		if err != nil {
-			return fmt.Errorf("replace reminder jobs: marshal payload: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO jobs (id, type, payload, run_at, status, attempts, max_attempts)
-			VALUES (?, 'reminder.send', ?, ?, 'pending', 0, 3)`,
-			uid.New(), string(payload), runAt.Format(time.RFC3339)); err != nil {
-			return fmt.Errorf("replace reminder jobs: insert: %w", err)
-		}
-	}
-	return tx.Commit()
 }

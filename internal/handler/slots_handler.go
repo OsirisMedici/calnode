@@ -61,6 +61,7 @@ var (
 //	from=YYYY-MM-DD  (default: today)
 //	to=YYYY-MM-DD    (default: today + max_future_days)
 //	tz=IANA/Zone     (default: UTC)
+//	dates=visitor    (interpret from/to in tz instead of host dates)
 func (h *Handler) GetSlots(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	tzName := r.URL.Query().Get("tz")
@@ -68,7 +69,7 @@ func (h *Handler) GetSlots(w http.ResponseWriter, r *http.Request) {
 	// when the event type opted in; computeSlots enforces the second half.
 	res, err := h.computeSlots(r.Context(), slug, tzName,
 		r.URL.Query().Get("from"), r.URL.Query().Get("to"),
-		slotsWanted{Taken: true, NoticeGap: true})
+		slotsWanted{Taken: true, NoticeGap: true, VisitorDates: r.URL.Query().Get("dates") == "visitor"})
 	switch {
 	case errors.Is(err, errEventTypeNotFound):
 		h.writeError(w, http.StatusNotFound, "event type not found")
@@ -148,6 +149,8 @@ func (h *Handler) GetSlots(w http.ResponseWriter, r *http.Request) {
 // human staring at a thin calendar; an agent is handed only bookable times and has
 // nothing to explain.
 type slotsWanted struct {
+	// VisitorDates limits results to the dates shown in the guest picker.
+	VisitorDates bool
 	// Taken asks for the starts a booking or calendar conflict removed. Still subject
 	// to the event type's own show_taken_slots opt-in.
 	Taken bool
@@ -175,9 +178,20 @@ func (h *Handler) computeSlots(ctx context.Context, slug, tzName, fromStr, toStr
 	}
 
 	now := time.Now().UTC()
-	dateFrom, dateTo, ok := parseDateRangeStr(fromStr, toStr, now, et.MaxFutureDays)
+	rangeClock := now
+	if want.VisitorDates {
+		rangeClock = now.In(bookerTZ)
+	}
+	dateFrom, dateTo, ok := parseDateRangeStr(fromStr, toStr, rangeClock, et.MaxFutureDays)
 	if !ok {
 		return slotsResult{}, errBadDateRange
+	}
+	first, last := dateFrom, dateTo
+	if want.VisitorDates {
+		// Host dates can be up to 26 hours either side of the guest clock.
+		// Generate the adjacent host days too, then trim all three outputs.
+		dateFrom = dateFrom.AddDate(0, 0, -2)
+		dateTo = dateTo.AddDate(0, 0, 2)
 	}
 
 	// Resolve the host pool for this event type by routing mode. Round-robin
@@ -262,6 +276,13 @@ func (h *Handler) computeSlots(ctx context.Context, slug, tzName, fromStr, toStr
 		Now:      now,
 	}
 
+	// A fixed event with several required attendees gates on all of them,
+	// just like the atomic booking operation. The engine's fixed mode only
+	// checks one host, so intersect these hosts' schedules explicitly.
+	if et.RoutingMode == "fixed" && len(pool) > 1 {
+		req.Event.RoutingMode = "collective"
+	}
+
 	// Taken slots are produced only when the caller asked for them AND this event type
 	// opted in. GenerateWithTaken walks the range a second time with busy ignored, so
 	// it is not free, and it returns exactly the information the default must withhold.
@@ -269,6 +290,22 @@ func (h *Handler) computeSlots(ctx context.Context, slug, tzName, fromStr, toStr
 	result, err := slots.GenerateDetailed(req, slots.Extras{Taken: showsTaken, NoticeGap: want.NoticeGap})
 	if err != nil {
 		return slotsResult{}, fmt.Errorf("slots generate: %w", err)
+	}
+
+	if want.VisitorDates {
+		trim := func(in []slots.Slot) []slots.Slot {
+			out := in[:0]
+			for _, s := range in {
+				day := calendarDate(s.Start)
+				if !day.Before(first) && !day.After(last) {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+		result.Free = trim(result.Free)
+		result.Taken = trim(result.Taken)
+		result.NoticeGap = trim(result.NoticeGap)
 	}
 
 	// Host metadata (name + avatar) for the candidate pool, so the booking page can
@@ -551,19 +588,26 @@ func (h *Handler) ownCalendarEvents(ctx context.Context, userID, from, to string
 	return events, rows.Err()
 }
 
+// calendarDate represents a wall-clock date using the UTC-midnight convention
+// of slots.Generate. Converting the instant to UTC first can change the date.
+func calendarDate(at time.Time) time.Time {
+	y, m, d := at.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
 // parseDateRangeStr resolves from/to date strings (either may be "") to UTC-midnight times.
 // Returns (from, to, ok). ok=false means the params were malformed.
 // maxFutureDays=0 is treated as 365 (no configured limit). The resolved
 // cap is always enforced on the to= param to prevent CPU-DoS via far-future dates.
 func parseDateRangeStr(fromStr, toStr string, now time.Time, maxFutureDays int) (time.Time, time.Time, bool) {
-	today := now.UTC().Truncate(24 * time.Hour)
+	today := calendarDate(now)
 
 	// Mirror generate.go: 0 means "no configured limit"; use 365 as the cap.
 	effectiveMax := maxFutureDays
 	if effectiveMax <= 0 {
 		effectiveMax = 365
 	}
-	cap := today.AddDate(0, 0, effectiveMax)
+	cap := calendarDate(now.Add(time.Duration(effectiveMax) * 24 * time.Hour))
 
 	var dateFrom, dateTo time.Time
 	var err error
@@ -590,6 +634,14 @@ func parseDateRangeStr(fromStr, toStr string, now time.Time, maxFutureDays int) 
 	}
 	if dateTo.Before(dateFrom) {
 		return time.Time{}, time.Time{}, false
+	}
+	// Keep the requested work bounded even for ancient from= values. A
+	// previously requested day may still be active in a distant time zone.
+	if earliest := today.AddDate(0, 0, -2); dateFrom.Before(earliest) {
+		dateFrom = earliest
+		if dateTo.Before(earliest) {
+			dateFrom = dateTo
+		}
 	}
 	return dateFrom, dateTo, true
 }

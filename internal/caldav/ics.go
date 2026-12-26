@@ -7,6 +7,7 @@ import (
 
 // icsEvent is the minimal slice of a VEVENT we need for conflict checking.
 type icsEvent struct {
+	uid         string
 	start, end  time.Time
 	transparent bool // TRANSP:TRANSPARENT — does not block time
 	cancelled   bool // STATUS:CANCELLED
@@ -48,6 +49,8 @@ func parseVEvents(data string) []icsEvent {
 				continue
 			}
 			switch upper {
+			case "UID":
+				cur.uid = value
 			case "DTSTART":
 				if t, isDate, ok := parseICSTime(params, value); ok {
 					cur.start = t
